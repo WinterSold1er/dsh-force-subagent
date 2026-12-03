@@ -15,7 +15,7 @@ rc.2 把旧的 Team 工具删了、改了 schema，并把看板工具挂到**会
 - **rc.2 默认是 standard 档**；在会话里打开 Team 开关后 `team_task_*` 才可见，此时进入 team 档。探测不到工具面时按 standard 档兜底（不会猜成 team 档）。
 - **提示词只点名当前档位真实存在的工具**：team 档才出现 `team_task_*` 与 `interrupt_agent`（后者还要求会话里真的可见）；standard 档只出现 `subagent` / `subagent_fork` / `send_message` / `list_agents` / `wait_agent` / `todo_write`。
 - **rc.2 的委派路径**：用 `subagent`（同进程）或 `subagent_fork`（继承上下文）创建成员；`list_agents` 查看成员（无参数，返回名字）；`send_message({ agent: 成员名, message })` 交回或追问；`wait_agent` 等待。没有 `spawn_teammate`，`send_message` 也没有 `target` / `agent_id`。
-- **门禁只提醒、不阻断**：`[team-gate]` 提醒后工具照常执行，每 turn 至多一条；派发过成员只让 `read` / `grep` / `glob` 的校验动作静默，`write` / `edit` / `bash` / `run_code` 等仍会提醒（派发过一次 ≠ 整轮免检）。
+- **门禁只提醒、不阻断**：`[team-gate]` 提醒后工具照常执行，每 turn 内按「段」重新计数：每段（每条真人消息之后）派发前至多一条、派发后至多一条，合计至多两条；用户中途插话（新的用户消息）后该段重新计数，新 turn 令牌变化后重新提醒。派发过成员只让 `read` / `grep` / `glob` 的校验动作静默，`write` / `edit` / `bash` / `run_code` 等仍会提醒（派发过一次 ≠ 整轮免检）。
 - **`/using-agent-team on|off|<task>` 语义不变**：`on`/裸命令开启，`off` 关闭，其它文本视为开启并附带持续任务；开关存在会话事件里，不落盘。
 
 ## 2. 实现事实（rc.2 破坏性变更 + 证据）
@@ -50,7 +50,7 @@ rc.2 把旧的 Team 工具删了、改了 schema，并把看板工具挂到**会
 - **监控面 = 除编排动作外的全部工具**：`mcp__*`、`office_*`、未枚举的插件工具都按「Lead 亲自下场」处理，不再维护 17 个硬编码名字。
 - **哪些豁免**：`VALIDATION_TOOLS`（`read` / `grep` / `glob`）仅当**本轮已派发**（`DISPATCH_TOOLS` = `subagent` / `subagent_fork` / `workflow`）时静默；未派发时同样提醒。
 - **派发过一次 ≠ 整轮免检**：`write` / `edit` / `apply_patch` / `str_replace_editor` / `bash` / `run_code` / `terminal_*` / `web_fetch` / `web_search` / `read_image` / `pwsh` 及未枚举工具，无论本轮是否派发过都提醒（`leadGateReminder` 的两态文案按 `dispatched` 与档位措辞）。
-- **每 turn 至多一次**：`remindOnce` 去重 key 为 `lead-evidence:${turnStart}`（`turnStart` = 最后一个 `turn/start` 的下标），容器是 `WeakMap<会话对象, Set<key>>`；新 turn 令牌变化后重新提醒。
+- **每段派发前 / 派发后各至多一次**：`remindOnce` 去重 key 为 `lead-evidence:${turnStart}:${pre-dispatch|post-dispatch}:${humanMessageCount}`（`turnStart` = 最后一个 `turn/start` 的下标；`humanMessageCount` = 本轮内 `source.kind === 'user'` 的 `user/message` 条数，只有真人消息计入，和 `wait-spin` / `member-gate` / `flat-delegation` 同口径），容器是 `WeakMap<会话对象, Set<key>>`；同一段（同 turnStart + 同 N）同阶段只投递一次，派发前 / 派发后两阶段互不吞噬（同段合计至多两条）；用户中途插话（N 变化）后 key 变化即重新计数，新 turn 令牌变化后重新提醒。
 - **只提醒、不阻断**：全插件没有任何 `{ kind: 'deny' }` 返回，提醒经 `agent.inject` 以 notice 形态投递后 `return next()`。
 - **无委派能力档**：提醒直说「无法派发成员，工具由你直接执行」，并提示检查 `subagent` 服务与 `maxDepth`。
 - **fail-open**：无 session、事件不可读、找不到 `turn/start`、读取抛错 → 放行 + `warnFailOpen` 只 warn 一次。

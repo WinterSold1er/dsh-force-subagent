@@ -20,8 +20,9 @@
  *   **删除「本轮派发过就整轮静默」**：本轮已派发不再是豁免开关——
  *     仅 read / grep / glob 在本轮已派发后视为「校验产物」豁免；write / edit / bash / run_code / mcp__* 等
  *     派发后仍提醒（文案换成「派发不等于放手」分支）。子代理（header.delegationDepth>=1）仍不提醒。
- *   去重粒度 = 轮次：提醒 key = lead-evidence:${最后一个 turn/start 的下标}，同轮只提醒一次，
- *     新的 turn/start 到来（Lead 收到新消息）后重新提醒一次；
+ *   去重粒度 = 轮次 × 阶段 × 本轮真人消息条数 N：提醒 key = lead-evidence:${最后一个 turn/start 的下标}:${pre-dispatch|post-dispatch}:${N}，
+ *     同一段（同一 turn 内、同一条真人消息之后）同阶段只提醒一次，派发前 / 派发后互不吞噬，每段上限 2 条；
+ *     用户插话（追加一条真人消息）后 N 变化 → 该段重新计数；新的 turn/start 到来（Lead 收到新消息）后重新提醒一次；
  *   会话是否还有 running 成员、本轮是否 interrupt_agent 过成员都不参与判定（hasRunningMember 与 interrupt_agent 判据已移除）；
  *   编排类工具（rc.2 真实存在的委派 / 调度 / 看板 / 提问工具）不受影响；rc.1 的 spawn_teammate 已不是编排动作，按普通工具提醒；
  *   单靠 team_task_create 不算已派发（仍提醒一次）；

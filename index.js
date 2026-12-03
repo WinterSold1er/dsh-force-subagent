@@ -11,9 +11,9 @@
  * task 随 `command/run` 事件持久在 section 里，直到 `off`。不写任何自定义状态。
  * tools/pre-execute：成员侧、flat 模式成员侧与 Lead 侧一律是软门禁（放行 + 投递一次模型可见提醒，复用 agent.inject 通道）；
  * 插件在任何判据下都不返回拒绝结果。监控面 = 「除编排动作（subagent / send_message / wait_agent / todo_write 等）以外的
- * 全部工具」：实现 / 取证 / 执行 / mcp__* 等未枚举工具都按「Lead 亲自下场」处理，每个 turn 首次投递一条提醒并照常放行；
- * read / grep / glob 仅在本 turn 已派发成员后视为「校验产物」而豁免。去重令牌是最后一个 turn/start 的下标，
- * 同一个 turn 只提醒一次，新的 turn 开始后重新提醒——「派发过一次」不再构成整轮豁免。
+ * 全部工具」：实现 / 取证 / 执行 / mcp__* 等未枚举工具都按「Lead 亲自下场」处理，每段（每条真人消息之后）派发前与派发后各投递至多一条提醒（每段上限 2 条）并照常放行；
+ * read / grep / glob 仅在本 turn 已派发成员后视为「校验产物」而豁免。去重令牌是最后一个 turn/start 的下标 + 阶段（派发前 / 派发后）+ 本轮真人消息条数 N，
+ * 同一段内派发前 / 派发后各最多提醒一次，用户插话或新的 turn 开始后重新提醒——「派发过一次」不再构成整轮豁免。
  * 注入文案与门禁分类都从本步真实工具面派生（systemPrompt 的 context.toolSet / tools/pre-execute 的 exec.toolSet +
  * ctx.tools.definitions(scope, toolSet)），探测不到时降级为标准档文案并 warn 一次，绝不静态断言工具存在。
  */
@@ -44,6 +44,7 @@ export const DEFAULT_CONFIG = { enabled: true, mode: 'nested', member: { ...DEFA
 const routeSchema = () => Schema.object({
   provider: Schema.string().default(DEFAULT_ROUTE.provider),
   model: Schema.string().default(DEFAULT_ROUTE.model),
+  reasoningEffort: Schema.string().default(''),
 })
 
 /**
@@ -54,6 +55,7 @@ const routeSchema = () => Schema.object({
 const optionalRouteSchema = () => Schema.object({
   provider: Schema.string().default(''),
   model: Schema.string().default(''),
+  reasoningEffort: Schema.string().default(''),
 })
 
 const workspaceSchema = () => Schema.object({
@@ -114,6 +116,32 @@ function normalizeMode(value, fallback, warn) {
  */
 const warnedReviewerConfig = new Set()
 
+/** 字符串去空白后非空才返回，否则 undefined。 */
+function nonEmpty(value) {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  return trimmed.length > 0 ? trimmed : undefined
+}
+
+/**
+ * 路由归一化：缺省或空白的 provider / model 回退 fallback；
+ * 只要 value 指定了非空 provider 或 model，绝不继承 fallback.reasoningEffort（防跨模型档位串扰）；
+ * 仅当 provider 与 model 均为空时，才允许继承 fallback.reasoningEffort。
+ */
+export function normalizeRoute(value, fallback) {
+  const candidate = unwrapVolatile(value)
+  const fields = candidate !== null && typeof candidate === 'object' ? candidate : {}
+  const rawProvider = nonEmpty(fields.provider)
+  const rawModel = nonEmpty(fields.model)
+  const hasOwnRoute = rawProvider !== undefined || rawModel !== undefined
+  const provider = rawProvider ?? fallback.provider
+  const model = rawModel ?? fallback.model
+  const ownEffort = nonEmpty(fields.reasoningEffort)
+  const fallbackEffort = nonEmpty(fallback.reasoningEffort)
+  const reasoningEffort = hasOwnRoute ? ownEffort : (ownEffort ?? fallbackEffort)
+  return reasoningEffort !== undefined ? { provider, model, reasoningEffort } : { provider, model }
+}
+
 /**
  * 可选路由归一化：provider 与 model 都是非空字符串才算「配置了」。
  * - 两段都空 / 缺失 / 非法 → undefined：不挂字段，配置结果仍与 DEFAULT_CONFIG 深相等，
@@ -124,8 +152,9 @@ const warnedReviewerConfig = new Set()
 function optionalRoute(value, location, warn) {
   const candidate = unwrapVolatile(value)
   const fields = candidate !== null && typeof candidate === 'object' ? candidate : {}
-  const provider = typeof fields.provider === 'string' && fields.provider.length > 0 ? fields.provider : ''
-  const model = typeof fields.model === 'string' && fields.model.length > 0 ? fields.model : ''
+  const provider = nonEmpty(fields.provider) ?? ''
+  const model = nonEmpty(fields.model) ?? ''
+  const reasoningEffort = nonEmpty(fields.reasoningEffort)
   if (provider.length === 0 && model.length === 0) return undefined
   if (provider.length === 0 || model.length === 0) {
     if (!warnedReviewerConfig.has(location)) {
@@ -134,7 +163,7 @@ function optionalRoute(value, location, warn) {
     }
     return undefined
   }
-  return { provider, model }
+  return reasoningEffort !== undefined ? { provider, model, reasoningEffort } : { provider, model }
 }
 
 /** 配置深合并：缺省/非法值回退默认，workspaces 逐项规范化，永不抛。warn 可选，用于 mode 非法取值与半残 reviewer 路由（均 warn-once）。 */
@@ -142,14 +171,6 @@ export function resolveConfig(config, warn) {
   const source = unwrapVolatile(config)
   const root = source !== null && typeof source === 'object' ? source : {}
   const mode = normalizeMode(root.mode, DEFAULT_CONFIG.mode, warn)
-  const route = (value, fallback) => {
-    const candidate = unwrapVolatile(value)
-    const fields = candidate !== null && typeof candidate === 'object' ? candidate : {}
-    return {
-      provider: typeof fields.provider === 'string' && fields.provider.length > 0 ? fields.provider : fallback.provider,
-      model: typeof fields.model === 'string' && fields.model.length > 0 ? fields.model : fallback.model,
-    }
-  }
   const workspaces = {}
   const rawWorkspaces = unwrapVolatile(root.workspaces)
   if (rawWorkspaces !== null && typeof rawWorkspaces === 'object' && !Array.isArray(rawWorkspaces)) {
@@ -158,8 +179,8 @@ export function resolveConfig(config, warn) {
       const item = unwrapVolatile(entry)
       if (item === null || typeof item !== 'object' || Array.isArray(item)) continue
       const normalized = {
-        member: route(item.member, DEFAULT_CONFIG.member),
-        subagent: route(item.subagent, DEFAULT_CONFIG.subagent),
+        member: normalizeRoute(item.member, DEFAULT_CONFIG.member),
+        subagent: normalizeRoute(item.subagent, DEFAULT_CONFIG.subagent),
       }
       // 工作区 reviewer 同样是可选的：未配就不挂字段，让 resolveRoute 回退全局 reviewer 或 member / subagent。
       const scopedReviewer = optionalRoute(item.reviewer, `workspaces[${JSON.stringify(key)}].reviewer`, warn)
@@ -170,8 +191,8 @@ export function resolveConfig(config, warn) {
   const resolved = {
     enabled: typeof root.enabled === 'boolean' ? root.enabled : DEFAULT_CONFIG.enabled,
     mode,
-    member: route(root.member, DEFAULT_CONFIG.member),
-    subagent: route(root.subagent, DEFAULT_CONFIG.subagent),
+    member: normalizeRoute(root.member, DEFAULT_CONFIG.member),
+    subagent: normalizeRoute(root.subagent, DEFAULT_CONFIG.subagent),
     workspaces,
   }
   // reviewer 未配置时不挂字段：DEFAULT_CONFIG 里没有这个键，resolveConfig({}) 必须仍与它深相等。
@@ -303,6 +324,34 @@ const REVIEWER_NAME_RE = /^(?:[a-z0-9-]+-)?reviewer(?:-\d+)?$|^(?:code-)?review(
 // （可带冠词 the/this/that/a/an + code|diff|pr|changes|impl…|patch|commit|pull request）。
 const REVIEWER_LABEL_RE = /^\s*(?:please\s+)?(?:code[\s_-]*review(?:er)?|review(?:ing)?\s+(?:the\s+|this\s+|that\s+|a\s+|an\s+)?(?:code|diff|pr|changes|impl\w*|patch|commit|pull request)|review(?:ing)?(?:[ \t]*$|[ \t]*[:：(（][ \t]*(?:(?:round|pass|iter|iteration|轮|第|批|次)[ \t]*#?\d+|#?\d+)[)）]?[ \t]*$)|代码审查|审查代码|对抗审查|代码评审|评审代码)(?:$|[\s:：\-—(（])/i
 
+// 排查类 label 判据（与 REVIEWER_LABEL_RE 正交）：只认「无 name、无 agentPreset 命中」时，
+// 整条 label 就是一场排查 / 找问题 / 只读审计——锚定在开头（^\s*(?:please\s+)? 只容忍前置空白与礼貌前缀），
+// 中文排查 / 找问题 / 只读审计词组 + 英文绑定代码/问题/根因宾语的排查 / 诊断 / 审计 / 排障词组，
+// 词组后紧跟结尾或分隔符（属「宁可漏判」而非「宁可误判」：凡不确定就判 false，回退 member / subagent 路由由宿主负责）。
+// 排他否定前瞻（加在 ^\s*(?:please\s+)? 之后、仅保护本分支）：
+//   1) 中文基础：label 含「排查/定位/诊断/审计/调查 并」或「并 修复/修改/改写/解决/实现/重构/开发」即判 false；
+//      + 分隔符/连接词后直接跟修复/实现动词（如「代码审计：修复 SQL 注入」「问题排查 - 开发新功能」）亦判 false；
+//   2) 英文：分隔符/连词（and / then / to）后紧跟 fix / patch / implement / resolve / refactor / update / edit / develop / build / add 亦判 false，
+//      或 bug / issue / error / crash / failure 后紧跟 fix / fixes / fixing / patch / patching 亦判 false；
+//   3) 开发对象词拦截：20 个中文前缀 / 英文短语组后紧跟 [ \t]* + 开发对象词（中文工具/面板/按钮/页面/功能/能力/脚本/系统/平台/服务/插件/开发/实现/修复/改造/重构；
+//      英文 tool/tools/panel/panels/button/buttons/page/pages/feature/features/capability/capabilities/script/scripts/ui/dashboard/dashboards/log/logs/widget/widgets/module/modules）亦判 false。
+const REVIEWER_INVESTIGATION_ZH_PREFIX = '问题排查|故障排查|缺陷排查|根因排查|代码排查|排查问题|排查故障|排查缺陷|排查根因|找问题|查找问题|定位问题|根因分析|故障诊断|代码诊断|代码审计|安全审计|架构审计|只读审计|只读排查'
+const REVIEWER_INVESTIGATION_EN_PREFIX = '(?:(?:code|security|architecture|root[\\s_-]*cause)\\s+(?:audit|investigation|triage|diagnosis|troubleshooting)|(?:investigat|diagnos|audit|troubleshoot)(?:e|ing)?\\s+(?:the\\s+|this\\s+|that\\s+|a\\s+|an\\s+)?(?:code|codebase|repo|repository|diff|pr|changes|bug|bugs|issue|issues|error|errors|crash|crashes|failure|failures|root[\\s_-]*cause|problem|problems))'
+// 复合修复/实现拦截与开发对象词拦截均为「^...(?:前瞻)*(?:前缀)(?:结尾/分隔符)」形式，无嵌套量词：
+// [\s\S]* 只做线性回溯，50,000 字符基准实测 < 10ms（见 tests / 本轮验证）。
+const REVIEWER_INVESTIGATION_LABEL_RE = new RegExp(
+  '^\\s*(?:please\\s+)?' +
+  '(?![\\s\\S]*(?:(?:排查|定位|诊断|审计|调查)并|并(?:修复|修改|改写|解决|实现|重构|开发)))' +
+  '(?![\\s\\S]*(?:[:：\\-—,/&、，]|然后|再)[ \\t]*(?:修复|修改|改写|解决|实现|重构|开发))' +
+  '(?![\\s\\S]*(?:[:：\\-—,/&]|\\b(?:and|then|to)\\b)[ \\t]*(?:fix|patch|implement|resolve|refactor|update|edit|develop|build|add)\\b)' +
+  '(?![\\s\\S]*\\b(?:bug|issue|error|crash|failure)\\s+(?:fix|fixes|fixing|patch|patching)\\b)' +
+  '(?![\\s\\S]*(?:' + REVIEWER_INVESTIGATION_ZH_PREFIX + ')[ \\t]*(?:工具|面板|按钮|页面|功能|能力|脚本|系统|平台|服务|插件|开发|实现|修复|改造|重构))' +
+  '(?![\\s\\S]*(?:' + REVIEWER_INVESTIGATION_EN_PREFIX + ')[ \\t]*(?:tool|tools|panel|panels|button|buttons|page|pages|feature|features|capability|capabilities|script|scripts|ui|dashboard|dashboards|log|logs|widget|widgets|module|modules)\\b)' +
+  '(?:' + REVIEWER_INVESTIGATION_ZH_PREFIX + '|' + REVIEWER_INVESTIGATION_EN_PREFIX + ')' +
+  '(?:$|[\\s:：\\-—(（])',
+  'i'
+)
+
 const normalizedName = (value) => (typeof value === 'string' ? value.trim().toLowerCase() : '')
 
 /**
@@ -322,7 +371,7 @@ export function isReviewerActivation(spec, request) {
   // 未命名激活把 reviewer 直接写在 label 里（宿主允许 label 就是成员名）时同样算审查任务；
   // 仍然只认整条 label 就是一个 reviewer 名字，不做子串匹配。
   // 两条判据都必须锚定：任何一条都不许退化成「label 里某处出现 code review」。
-  return REVIEWER_LABEL_RE.test(label) || REVIEWER_NAME_RE.test(label.toLowerCase())
+  return REVIEWER_LABEL_RE.test(label) || REVIEWER_INVESTIGATION_LABEL_RE.test(label) || REVIEWER_NAME_RE.test(label.toLowerCase())
 }
 
 /** 宿主 Session 的 id：Session.id 与 SessionHeader.id 同源（core/session/src/types.ts:95 起）。 */
@@ -663,7 +712,7 @@ const dispatchHint = (caps) => {
  * Lead 提醒里的门禁规则：明确「派发过也不整轮豁免」，并给出只含真实工具名的出路。
  * 不枚举取证 / 实现工具名——被点名的工具由提醒正文按当次真实调用给出。
  */
-const leadGateSentence = (caps) => `【Lead 委派提醒，每轮都会生效】你自己动取证 / 实现 / 执行类工具（含 mcp__* 等插件工具）时，无论本轮是否已经派发成员，每个 turn 首次都会收到一条前缀 [team-gate] 的提醒，工具照常执行；只有 read / grep / glob 在本轮已派发后视为校验、不再提醒。正确做法：${planningHint(caps)}，${dispatchHint(caps)}。收到新消息开新一轮后同一判据会再提醒一次。`
+const leadGateSentence = (caps) => `【Lead 委派提醒，每轮都会生效】你自己动取证 / 实现 / 执行类工具（含 mcp__* 等插件工具）时，无论本轮是否已经派发成员，每段（每条真人消息之后）派发前与派发后各最多收到一条前缀 [team-gate] 的提醒（每段上限两次），工具照常执行；只有 read / grep / glob 在本轮已派发后视为校验、不再提醒。正确做法：${planningHint(caps)}，${dispatchHint(caps)}。用户插话或收到新消息开新一轮后同一判据会再提醒一次。`
 
 /** Lead nudge；关闭强制委派时由 promptText 返回空串。 */
 const leadNudge = (caps) => {
@@ -673,7 +722,7 @@ const leadNudge = (caps) => {
   const parts = ['本会话已启用 Agent-Team 强制委派提示（/using-agent-team off 可关闭）。Lead：不要独自实现；']
   parts.push(`${planningHint(caps)}，`)
   parts.push(`${dispatchHint(caps)}；`)
-  parts.push('审查代码的成员 / 子代理建议命名为 reviewer（如 name: "reviewer"）。')
+  parts.push('开发类任务中审查代码的成员 / 子代理建议命名为 reviewer（如 name: "reviewer"）；若任务一开始就是找问题、排查、诊断或只读审计（而非先开发再审查），派出的所有成员 / 子代理角色都必须是审查员（全部命名为 reviewer / reviewer-1 / reviewer-2 或 *-reviewer，无 name 的 workflow 等以「审查代码:」或「问题排查:」前缀命名 label），以统一分配审查代码模型。')
   parts.push(`然后先推进可做的工作，${waitAdvice(caps)}，收到结果立即处理；你只做架构、拆解、调度、仲裁与最终验收，细节实现全部派发。`)
   if (caps.send === true) parts.push(`派活与追问统一用 ${TOOL_MARKERS.send}({ agent: 成员名, message: 内容 })。`)
   parts.push(caps.list === true
@@ -732,6 +781,7 @@ const memberNudge = (caps, mode) => {
     .filter((entry) => entry !== '').join(' / ')
   const parts = [`${head}本会话的 Lead 已启用强制委派提示（/using-agent-team off 可关闭）：除编排类与只读工具（${orchestration} / job_* / skill / read / grep / glob）外，其余工具会被门禁放行但立即提醒，仍必须委派；你只是编排者，加载必需技能后，本轮第一个业务工具调用必须是委派，拆分子任务（写范围互斥）后单轮批量派发`]
   parts.push(board ? `并在 ${board} 登记；` : '；')
+  parts.push('若当前任务属于代码审查或找问题 / 排查 / 只读审计类工作，派出的下级子代理角色也必须全员设为审查员（name 用 reviewer / reviewer-1 / *-reviewer，无 name 的 workflow 等以审查或排查前缀开头命名 label），以分配审查代码模型；')
   parts.push(`宿主对委派深度有硬上限（subagent 服务的 maxDepth），派不出就是它太小，回报 Lead 调整而不是自己硬撑；只有 read、grep、glob 可自己用来校验产物，自己只做拆分、合并与校验；${waitAdvice(caps)}，收到结果立即处理。`)
   return parts.join('')
 }
@@ -752,7 +802,7 @@ const leadClause = (caps) => (caps === undefined || caps.probed !== true
   ? '本会话已开启 Agent-Team 强制委派提示；本会话的真实工具面尚未确认，是否具备委派能力以本轮系统提示的 Agent-Team 段为准。'
   : delegationTier(caps) === 'none'
     ? '但本会话未检测到委派工具，强制委派提示不生效：没有委派能力，直接执行任务即可，不要声称已派发成员（本会话真实工具面见系统提示的 Agent-Team 段）。'
-    : '你是 Lead：只做架构、拆解、调度、仲裁与最终验收；实现与测试必须委派（本会话真实可用的委派工具见系统提示的 Agent-Team 段）。')
+    : '你是 Lead：只做架构、拆解、调度、仲裁与最终验收；实现与测试（以及找问题 / 排查类工作）必须委派——排查类任务的所有成员角色都须设为审查员（如 name: "reviewer" / "reviewer-1"）以分配审查代码模型（本会话真实可用的委派工具见系统提示的 Agent-Team 段）。')
 
 const ENABLED_REMINDER = (caps) => `【强制委派提醒】用户通过 /using-agent-team 开启本会话的 Agent-Team 强制委派（持续到 /using-agent-team off）。${leadClause(caps)}`
 const ENABLED_TASK_REMINDER = (task, caps) => `【强制委派提醒】用户通过 /using-agent-team 开启本会话的 Agent-Team 强制委派，并下达任务（本会话持续有效，/using-agent-team off 关闭）：\n${task}\n${leadClause(caps)}`
@@ -899,24 +949,31 @@ const leadGateToolCategory = (tool) => {
 }
 
 /**
- * Lead 亲自下场时的提醒正文：两态（本轮未派发 / 本轮已派发），都只提探测到的真实工具名。
+ * Lead 亲自下场时的提醒正文：三态（未派发 / 已派发 / 无委派能力）加插话变体（N > 1），
+ * 都只提探测到的真实工具名。
  * 第三种（探测不到任何委派工具）直说没有委派能力、直接执行——不教不存在的工具，也不静默。
+ * 各分支都按「段」（每条真人消息之后）计数：派发前最多 1 条 + 派发后 1 条，用户插话后重新计数。
  */
-const leadGateReminder = (caps, tool, dispatched) => {
+const leadGateReminder = (caps, tool, dispatched, humanMessages = 0) => {
   const category = leadGateToolCategory(tool)
+  // 插话变体（本轮中途又有一条真人新指令，N > 1）：提醒必须点明「重新判断新指令」，
+  // 不能复用「本轮还没有派发成员」这类按轮生效的旧表述——插话时那句话可能已不成立。
+  if (humanMessages > 1) {
+    return `[team-gate] 提醒：用户在本轮中途又插话了一条新指令，请先判断这条新指令是否需要重新派发成员——需要就立即派发；若只是补充信息则用 read / grep / glob 校验。当前${category}「${tool}」仍会照常执行。本次调用已放行；插话后重新计数（本段派发前最多提醒一次、派发后另有同样一次，新的 turn 开始后会再提醒一次）。`
+  }
   if (delegationTier(caps) === 'none') {
-    return `[team-gate] 提醒：本会话没有探测到委派工具（subagent / subagent_fork 都不可用），无法派发成员，${category}「${tool}」由你直接执行。本次调用已放行；本 turn 只提醒一次。若宿主本应提供委派能力，请检查 subagent 服务与派发深度上限（maxDepth）。`
+    return `[team-gate] 提醒：本会话没有探测到委派工具（subagent / subagent_fork 都不可用），无法派发成员，${category}「${tool}」由你直接执行。本次调用已放行；每段（每条真人消息之后）最多提醒两次（派发前一次 + 派发后一次，当前阶段通常只有一次），用户插话后或新的 turn 开始后会再提醒一次。若宿主本应提供委派能力，请检查 subagent 服务与派发深度上限（maxDepth）。`
   }
   if (dispatched) {
-    return `[team-gate] 提醒：本轮已派发成员，但你仍在亲自执行${category}「${tool}」——派发不等于放手：实现与执行必须由成员完成，Lead 只做拆分、派发、合并与校验。本次调用已放行；本 turn 只提醒一次，新的 turn 开始后会再提醒一次。`
+    return `[team-gate] 提醒：本轮已派发成员，但你仍在亲自执行${category}「${tool}」——派发不等于放手：实现、排查与执行必须由成员完成（排查类任务全员设为 reviewer），Lead 只做拆分、派发、合并与校验。本次调用已放行；每段（每条真人消息之后）派发后最多提醒一次（派发前另有同样一次），用户插话后或新的 turn 开始后会再提醒一次。`
   }
-  return `[team-gate] 提醒：本轮还没有派发成员，${category}「${tool}」仍会照常执行。正确做法：${planningHint(caps)}，${dispatchHint(caps)}；Lead 只做拆分、派发、合并与校验。本次调用已放行；本 turn 只提醒一次，新的 turn 开始后会再提醒一次。`
+  return `[team-gate] 提醒：本轮还没有派发成员，${category}「${tool}」仍会照常执行。正确做法：${planningHint(caps)}，${dispatchHint(caps)}；Lead 只做拆分、派发、合并与校验。本次调用已放行；每段（每条真人消息之后）派发前最多提醒一次（派发后另有同样一次），用户插话后或新的 turn 开始后会再提醒一次。`
 }
 
 /** wait_agent 空转提醒：点名当前真实存在的处理入口（看板 / 任务板）。 */
 const waitGateReminder = (caps) => {
   const board = caps.board ? 'team_task_list' : caps.todo ? 'todo_write 的任务状态' : '已有结果'
-  return `[team-gate] 提醒：连续两次 wait_agent 之间没有任何有效动作，本次等待已放行，但同一 turn 只允许等待一次。先用 list_agents 与 ${board} 处理已有结果（已结束的队友、已完成任务），或直接推进任务。`
+  return `[team-gate] 提醒：连续两次 wait_agent 之间没有任何有效动作，本次等待已放行，但同一 turn 此行为最多只提醒一次（用户插话后会重新提醒一次）。先用 list_agents 与 ${board} 处理已有结果（已结束的队友、已完成任务），或直接推进任务。`
 }
 
 /** 已完成成员门禁的软提醒：interrupt_agent 不可用时不得再写软踢出流程。前缀保持不变，供测试断言。 */
@@ -966,6 +1023,55 @@ function readEvents(session) {
     if (Array.isArray(events)) return events
   }
   return undefined
+}
+
+/**
+ * 按 turn + 真人用户消息条数计算软门禁去重锚点（lead-evidence 与 wait-spin / member-gate / flat-delegation
+ * 共用同一口径）：
+ * - turnStart = 会话事件里最后一个 turn/start 的下标；
+ * - humanMessageCount = events.slice(turnStart + 1) 中 type === 'user/message' 且
+ *   data.source.kind === 'user' 的条数（只认真人消息；'force-subagent' 插件自注入
+ *   （本门禁自己投的提醒）、'system-reminder'、'agent-instructions'、'time-context'、
+ *   'runtime-context'、'agent-message'、'skill-catalog' 一律不计，防止门禁被自己的注入无限唤醒；
+ * - lastHumanIndex = 上述真人消息中最后一条在本轮内的下标（lead-evidence 用于判定「插话后是否已派发」）。
+ * 找不到 turn/start 或拿不到事件 → null，调用方退化成原静态键或 fail-open，绝不抛错。
+ * @param events - 会话事件数组（未读取失败时传 undefined）。
+ * @returns { turnStart, humanMessageCount, lastHumanIndex, thisTurn } 或 null。
+ */
+function turnAnchorFromEvents(events) {
+  if (!Array.isArray(events)) return null
+  let turnStart = -1
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    if (events[index]?.type === 'turn/start') {
+      turnStart = index
+      break
+    }
+  }
+  if (turnStart < 0) return null
+  const thisTurn = events.slice(turnStart + 1)
+  let humanMessageCount = 0
+  let lastHumanIndex = -1
+  for (let index = 0; index < thisTurn.length; index += 1) {
+    const event = thisTurn[index]
+    if (event?.type === 'user/message' && event?.data?.source?.kind === 'user') {
+      humanMessageCount += 1
+      lastHumanIndex = index
+    }
+  }
+  return { turnStart, humanMessageCount, lastHumanIndex, thisTurn }
+}
+
+/**
+ * 会话版本的 turnAnchorFromEvents：读 events 后再调用；读取失败一律返回 null（fail-open）。
+ */
+function turnAnchor(session) {
+  let events
+  try {
+    events = readEvents(session)
+  } catch (error) {
+    return null
+  }
+  return turnAnchorFromEvents(events)
 }
 
 /** 本插件的 loader entry id；settings.describe() 的 ns 就是它。 */
@@ -1619,7 +1725,11 @@ export function apply(ctx, config = {}) {
                 break
               }
               if (lastCall?.data?.name === 'wait_agent') {
-                remindOnce(agent, 'wait-spin', waitGateReminder(caps))
+                // 去重键 = 共享锚点 helper（与 lead-evidence 同口径）：按 turn + 真人消息条数分键，
+                // 插话后令牌变化 → 重新提醒一次；拿不到 turn/start 时退化成原静态键，绝不抛错。
+                const waitAnchor = turnAnchorFromEvents(waitEvents)
+                const waitKey = waitAnchor ? `wait-spin:${waitAnchor.turnStart}:${waitAnchor.humanMessageCount}` : 'wait-spin'
+                remindOnce(agent, waitKey, waitGateReminder(caps))
                 return next()
               }
             }
@@ -1684,7 +1794,12 @@ export function apply(ctx, config = {}) {
         // flat 模式：成员自己执行，只封死派子代理这条路；白名单不再限制成员的其余工具。
         if (modeFor() === 'flat') {
           if (DELEGATION_TOOLS.has(tool) && enabledIn(membership.root?.session)) {
-            remindOnce(agent, 'flat-delegation', flatGateReminder(caps, tool))
+            // 去重键 = 共享锚点 helper（与 lead-evidence 同口径）：成员锚点取成员自身会话
+            // （agent.session），插话后令牌变化 → 重新提醒一次；成员会话拿不到 turn/start 时
+            // 退化成原静态键，绝不抛错。
+            const flatAnchor = turnAnchor(agent?.session)
+            const flatKey = flatAnchor ? `flat-delegation:${flatAnchor.turnStart}:${flatAnchor.humanMessageCount}` : 'flat-delegation'
+            remindOnce(agent, flatKey, flatGateReminder(caps, tool))
           }
           return next()
         }
@@ -1692,18 +1807,26 @@ export function apply(ctx, config = {}) {
         if (isAllowedTool(tool, caps)) return next()
         // 开关取 Lead（root）会话：成员会话没有自己的 command/run 记录。
         if (enabledIn(membership.root?.session)) {
-          remindOnce(agent, 'member-gate', memberGateReminder(caps, tool))
+          // 去重键 = 共享锚点 helper（与 lead-evidence 同口径）：成员锚点取成员自身会话
+          // （agent.session），插话后令牌变化 → 重新提醒一次；成员会话拿不到 turn/start 时退化成
+          // 原静态键，绝不抛错。
+          const memberAnchor = turnAnchor(agent?.session)
+          const memberKey = memberAnchor ? `member-gate:${memberAnchor.turnStart}:${memberAnchor.humanMessageCount}` : 'member-gate'
+          remindOnce(agent, memberKey, memberGateReminder(caps, tool))
         }
       }
       // Lead 门禁（R3）：监控面 = 「除编排动作以外的全部工具」——不再维护 17 个硬编码工具名，
       // mcp__* / office_* / present 等未枚举工具同样命中（isOrchestrationTool 之外一律按下场处理）。
       // 规则（设计 §3.1 / §3.2）：
-      // - 实现 / 执行 / 外部取证 / 未知工具：每个 turn 首次触发一次 [team-gate]，与「本轮是否已派发」无关；
+      // - 实现 / 执行 / 外部取证 / 未知工具：每段（每条真人消息之后）派发前最多触发一次 [team-gate]；
       // - read / grep / glob：仅在本轮已派发成员后视为「校验产物」豁免，未派发时照样提醒；
       // - 已派发成员**不构成整轮豁免**：旧实现「本轮出现过 DISPATCH_TOOLS 就整轮静默」让 Lead 派一次
       //   subagent 换整轮自由（S1），这条已删除；
       // - 提醒始终是 notice（remindOnce → agent.inject + notice 形态），不 deny、不阻断。
-      // 去重令牌 = 最后一个 turn/start 在事件序列里的下标：同一轮只提醒一次（两种态共用），跨轮重新提醒。
+      // 去重令牌 = 最后一个 turn/start 的下标 + 阶段（派发前 / 派发后）+ 本轮真人消息条数 N：
+      // 同一 turn 内、同一条真人消息之后（同一「段」）派发前最多提醒一次、派发后最多提醒一次
+      // （两阶段互不吞噬，每段上限 2 条），用户插话后 N 变化 → 该段重新计数；
+      // 跨轮（turnStart 变化）令牌变化后重新提醒一次。
       // 拿不到判定依据（无 session / 事件读不到 / 找不到 turn/start / 读取抛错）一律 fail-open：
       // 不提醒、放行工具调用，只 warn 一次，避免把宿主卡死或刷屏。
       if (membership?.role !== 'teammate' && !isOrchestrationTool(tool, caps)) {
@@ -1734,23 +1857,29 @@ export function apply(ctx, config = {}) {
           warnFailOpen(tool, '会话事件不可读（readEvents 无返回），无法判定本轮是否已派发成员')
           return next()
         }
-        let turnStart = -1
-        for (let index = events.length - 1; index >= 0; index -= 1) {
-          if (events[index]?.type === 'turn/start') {
-            turnStart = index
-            break
-          }
-        }
-        if (turnStart < 0) {
+        // 按共享锚点 helper 判定「本轮」：turn/start 的下标 + 本轮真人消息条数 N。
+        // 只认 source.kind === 'user' 的 user/message——机器消息（force-subagent 自注入、
+        // system-reminder / agent-instructions / time-context / runtime-context / agent-message /
+        // skill-catalog 等）一律不计，防止门禁被自己的注入无限唤醒。
+        const anchor = turnAnchorFromEvents(events)
+        if (!anchor) {
           warnFailOpen(tool, '会话事件中找不到 turn/start，无法判定「本轮」')
           return next()
         }
-        const thisTurn = events.slice(turnStart + 1)
-        // 派发过只影响 read / grep / glob 的校验豁免，不再是「整轮静默」的开关。
-        const dispatched = thisTurn.some((event) => event?.type === 'tool/call' && DISPATCH_TOOLS.has(event?.data?.name))
+        const { turnStart, humanMessageCount, lastHumanIndex, thisTurn } = anchor
+        // 「已派发」的新口径 = 最后一条真人消息**之后**是否派发过成员：插话之前派发过 ≠ 插话之后已派发，
+        // 插话之后门禁必须重新要求委派。lastHuman 取不到（理论上不应发生）→ 安全回退到旧口径（整轮扫描），不抛错。
+        const dispatchSource = lastHumanIndex >= 0 ? thisTurn.slice(lastHumanIndex + 1) : thisTurn
+        const dispatched = dispatchSource.some((event) => event?.type === 'tool/call' && DISPATCH_TOOLS.has(event?.data?.name))
+        // 校验豁免：本轮（或插话后）已派发 → read / grep / glob 不再提醒。
         if (VALIDATION_TOOLS.has(tool) && dispatched) return next()
-        // 轮次令牌 = 最后一个 turn/start 的下标：同轮只提醒一次，跨轮令牌变化后重新提醒一次。
-        remindOnce(agent, `lead-evidence:${turnStart}`, leadGateReminder(caps, tool, dispatched))
+        // 非校验类工具不享受豁免：派发后仍亲自执行同样是违规，提醒走 post-dispatch 阶段。
+        // 去重令牌 = 轮次 + 阶段（派发前 / 派发后）+ 本轮真人消息条数 N：同一 turn 内、同一条真人消息
+        // 之后（同一「段」），派发前最多 1 条、派发后最多 1 条（两阶段互不吞噬，每段上限 2 条）；
+        // 用户插话（新的 source.kind === 'user' 消息追加）后 N 变化 → 新键 → 该段重新计数，
+        // 同时 dispatched 已按插话重置（判定口径见上），插话后的未派发段可再收到派发前提醒；
+        // 跨轮（turnStart 变化）令牌变化亦重新提醒一次。
+        remindOnce(agent, `lead-evidence:${turnStart}:${dispatched ? 'post-dispatch' : 'pre-dispatch'}:${humanMessageCount}`, leadGateReminder(caps, tool, dispatched, humanMessageCount))
         return next()
       }
       return next()
@@ -1909,8 +2038,12 @@ export function apply(ctx, config = {}) {
                 provider: route.provider,
                 model: route.model,
               }
-              // 显式给了 reasoningEffort 也要删：核心只在「调用方未显式给」时才清继承的推理档位。
-              delete agentOptions.reasoningEffort
+              if (route.reasoningEffort !== undefined) {
+                agentOptions.reasoningEffort = route.reasoningEffort
+              } else {
+                // 显式给了 reasoningEffort 也要删：核心只在「调用方未显式给」时才清继承的推理档位。
+                delete agentOptions.reasoningEffort
+              }
               // 注入落点必须是顶层 agentOptions：宿主只读顶层——manager.resolveChildAgentOptions(parent,
               // spec.agentOptions)（packages/subagent/subagent/src/manager.ts:340），写进 request 包装等于没写。
               // 仍组装新 spec 而非就地写：入参 spec 保持未污染，调用方与并发观察者看到的仍是原值。

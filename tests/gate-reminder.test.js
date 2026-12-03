@@ -7,7 +7,8 @@
  *    + 执行工具 run_code / terminal_open / terminal_read / terminal_send / terminal_signal，
  *    task-4 / task-8 / task-11）：
  *    判据命中同样只提醒、不拦截——提醒点名工具与出路 team_task_create / subagent，next 恰好一次；
- *    同一轮只提醒一次，新的 turn/start 之后重新提醒一次（去重令牌 = 最后一个 turn/start 的下标）。
+ *    同一段（同一 turn 内、同一条真人消息之后）同阶段只提醒一次（去重令牌 = 最后一个 turn/start 的下标 + 阶段：pre-dispatch / post-dispatch + 本轮真人消息条数 N），
+    派发前 / 派发后互不吞噬，每段上限 2 条；用户插话后 N 变化 → 该段重新计数；新的 turn/start 之后重新提醒一次。
  *    Lead 提示词必须预先告知这套「提醒 + 放行」口径。
  *  - 提醒：调用方 Agent 的 inject 恰好收到 1 条 notice（source.form === 'notice'），正文以 [team-gate] 开头、
  *    点名被劝阻的工具，并给出正确做法（委派 / spawn 新成员 / 先登记任务 / 先处理已有结果）。
