@@ -213,3 +213,104 @@ test('工作区 key 解析出的 key 与 reviewer 覆盖同源：沿 parentSessi
   assert.deepEqual(resolveRoute(settings, key, 'reviewer'), REVIEWER_SCOPED_B, '上溯得到的 key 必须与工作区覆盖用同一个 key')
   assert.deepEqual(resolveRoute(settings, key, 'member'), DEFAULT_CONFIG.member, '该工作区没配 member：member 落默认，与 reviewer 互不干扰')
 })
+
+// ── 工作区路由 reasoningEffort：归一化、防串扰与回退 ──────────────────────────
+
+test('resolveConfig：工作区条目中 member / subagent / reviewer 的 reasoningEffort 归一化（trim 与空白省略）', () => {
+  const settings = resolveConfig({
+    workspaces: {
+      '/repo/trim': {
+        member: { provider: 'wm-p', model: 'wm-m', reasoningEffort: ' high ' },
+        subagent: { provider: 'ws-p', model: 'ws-m', reasoningEffort: '\tmedium ' },
+        reviewer: { provider: 'wr-p', model: 'wr-m', reasoningEffort: ' low ' },
+      },
+      '/repo/blank': {
+        member: { provider: 'bm-p', model: 'bm-m', reasoningEffort: '   ' },
+        subagent: { provider: 'bs-p', model: 'bs-m', reasoningEffort: '' },
+        reviewer: { provider: 'br-p', model: 'br-m', reasoningEffort: '  ' },
+      },
+    },
+  })
+
+  assert.deepEqual(settings.workspaces['/repo/trim'].member, { provider: 'wm-p', model: 'wm-m', reasoningEffort: 'high' })
+  assert.deepEqual(settings.workspaces['/repo/trim'].subagent, { provider: 'ws-p', model: 'ws-m', reasoningEffort: 'medium' })
+  assert.deepEqual(settings.workspaces['/repo/trim'].reviewer, { provider: 'wr-p', model: 'wr-m', reasoningEffort: 'low' })
+
+  assert.deepEqual(settings.workspaces['/repo/blank'].member, { provider: 'bm-p', model: 'bm-m' })
+  assert.deepEqual(settings.workspaces['/repo/blank'].subagent, { provider: 'bs-p', model: 'bs-m' })
+  assert.deepEqual(settings.workspaces['/repo/blank'].reviewer, { provider: 'br-p', model: 'br-m' })
+  assert.equal('reasoningEffort' in settings.workspaces['/repo/blank'].member, false)
+  assert.equal('reasoningEffort' in settings.workspaces['/repo/blank'].subagent, false)
+  assert.equal('reasoningEffort' in settings.workspaces['/repo/blank'].reviewer, false)
+})
+
+test('resolveRoute：工作区切换模型且未配 reasoningEffort 时绝不泄漏全局 reasoningEffort；未覆写时正确回退全局路由及其 reasoningEffort', () => {
+  const settings = resolveConfig({
+    member: { provider: 'g-mp', model: 'g-mm', reasoningEffort: 'high' },
+    subagent: { provider: 'g-sp', model: 'g-sm', reasoningEffort: 'medium' },
+    reviewer: { provider: 'g-rp', model: 'g-rm', reasoningEffort: 'xhigh' },
+    workspaces: {
+      '/repo/override': {
+        member: { provider: 'w-mp', model: 'w-mm', reasoningEffort: '' },
+        subagent: { model: 'w-sm' },
+        reviewer: { provider: 'w-rp', model: 'w-rm', reasoningEffort: '   ' },
+      },
+      '/repo/inherit': {
+        member: { provider: '', model: '' },
+      },
+      '/repo/effort-only': {
+        member: { provider: '', model: '', reasoningEffort: ' low ' },
+      },
+    },
+  })
+
+  // 工作区切换模型（即使只切了 model 或 reasoningEffort 传空串/省略）-> 绝不泄漏全局 reasoningEffort
+  const overrideMember = resolveRoute(settings, '/repo/override', 'member')
+  assert.deepEqual(overrideMember, { provider: 'w-mp', model: 'w-mm' })
+  assert.equal('reasoningEffort' in overrideMember, false, '工作区切换 member 模型不得泄漏全局 reasoningEffort')
+
+  const overrideSubagent = resolveRoute(settings, '/repo/override', 'subagent')
+  assert.deepEqual(overrideSubagent, { provider: DEFAULT_ROUTE.provider, model: 'w-sm' })
+  assert.equal('reasoningEffort' in overrideSubagent, false, '工作区仅切换 subagent.model 不得泄漏全局 reasoningEffort')
+
+  const overrideReviewer = resolveRoute(settings, '/repo/override', 'reviewer')
+  assert.deepEqual(overrideReviewer, { provider: 'w-rp', model: 'w-rm' })
+  assert.equal('reasoningEffort' in overrideReviewer, false, '工作区切换 reviewer 模型不得泄漏全局 reasoningEffort')
+
+  // 工作区条目存在但 member/subagent 留空 -> 回退 DEFAULT_ROUTE（且不泄漏全局 reasoningEffort）；
+  // reviewer 未配置 -> 回退全局 reviewer 及其 reasoningEffort；未命中 workspaces 的工作区 -> 全量回退全局路由及其 reasoningEffort
+  assert.deepEqual(resolveRoute(settings, '/repo/inherit', 'member'), { provider: DEFAULT_ROUTE.provider, model: DEFAULT_ROUTE.model })
+  assert.deepEqual(resolveRoute(settings, '/repo/inherit', 'subagent'), { provider: DEFAULT_ROUTE.provider, model: DEFAULT_ROUTE.model })
+  assert.deepEqual(resolveRoute(settings, '/repo/inherit', 'reviewer'), { provider: 'g-rp', model: 'g-rm', reasoningEffort: 'xhigh' })
+  assert.deepEqual(resolveRoute(settings, '/repo/unknown', 'member'), { provider: 'g-mp', model: 'g-mm', reasoningEffort: 'high' })
+  assert.deepEqual(resolveRoute(settings, '/repo/unknown', 'subagent'), { provider: 'g-sp', model: 'g-sm', reasoningEffort: 'medium' })
+  assert.deepEqual(resolveRoute(settings, '/repo/unknown', 'reviewer'), { provider: 'g-rp', model: 'g-rm', reasoningEffort: 'xhigh' })
+
+  // 工作区条目的 member 仅填 reasoningEffort（provider/model 均空）-> 回退 DEFAULT_ROUTE 并保留去空白后的 reasoningEffort
+  assert.deepEqual(resolveRoute(settings, '/repo/effort-only', 'member'), {
+    provider: DEFAULT_ROUTE.provider,
+    model: DEFAULT_ROUTE.model,
+    reasoningEffort: 'low',
+  })
+})
+
+test('resolveRoute：工作区 reviewer 仅填 reasoningEffort（provider/model 均空）或半残时被忽略并回退全局 reviewer', () => {
+  const warnings = []
+  const settings = resolveConfig({
+    reviewer: { provider: 'g-rp', model: 'g-rm', reasoningEffort: 'xhigh' },
+    workspaces: {
+      '/repo/empty-rev': { reviewer: { provider: '', model: '', reasoningEffort: 'low' } },
+      '/repo/half-rev-effort': { reviewer: { provider: 'only-p', model: '', reasoningEffort: 'low' } },
+    },
+  }, (message) => warnings.push(message))
+
+  assert.equal('reviewer' in settings.workspaces['/repo/empty-rev'], false, 'provider/model 均空时不得保留悬空 reasoningEffort')
+  assert.equal('reviewer' in settings.workspaces['/repo/half-rev-effort'], false, '半残 reviewer 携带 reasoningEffort 时仍必须整条忽略')
+
+  assert.deepEqual(resolveRoute(settings, '/repo/empty-rev', 'reviewer'), { provider: 'g-rp', model: 'g-rm', reasoningEffort: 'xhigh' })
+  assert.deepEqual(resolveRoute(settings, '/repo/half-rev-effort', 'reviewer'), { provider: 'g-rp', model: 'g-rm', reasoningEffort: 'xhigh' })
+
+  const halfWarnings = warnings.filter((message) => /只配置了一半/.test(message))
+  assert.equal(halfWarnings.length, 1, `仅半残工作区应告警一次，全空条目不得告警，实际：${JSON.stringify(warnings)}`)
+  assert.ok(halfWarnings[0].includes('/repo/half-rev-effort'))
+})

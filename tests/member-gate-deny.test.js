@@ -222,3 +222,34 @@ test('边界组：门禁不成立时不得 deny，且 next 恰好一次', async 
     })
   }
 })
+
+test('M-N1 成员再派子代理同一 turn 提醒一次；插话（真人消息）后再次触发 → 必须再提醒一次', async () => {
+  const leadEvents = [{ type: 'command/run', data: { name: COMMAND_NAME, args: 'on' } }]
+  const ownEvents = [
+    { type: 'turn/start', data: { turn: 1 } },
+    { type: 'user/message', data: { source: { kind: 'user' } } },
+  ]
+  const membership = { role: 'teammate', id: 'team-1', name: 'worker-1', root: { session: { snapshotEvents: () => leadEvents } } }
+  const agent = {
+    session: { snapshotEvents: () => ownEvents },
+    membership,
+    notices: [],
+    inject(message) { this.notices.push(message) },
+  }
+  const host = memberHost(membership)
+  apply(host.ctx)
+  // 首次命中（白名单外工具）→ 1 条提醒。
+  await gateOutcome(host, execOf('bash', agent))
+  assert.equal(agent.notices.length, 1, 'M-N1：首次越界必须投递 1 条提醒')
+  // R-1 回归：同 turn 换工具再次调用 → 不重复提醒（锚点不依赖工具名）。
+  await gateOutcome(host, execOf('edit', agent))
+  assert.equal(agent.notices.length, 1, `M-N1：同 turn 换工具不得重复提醒，实际 ${agent.notices.length} 条`)
+  // 插话落地：同 turn 追加一条真人 user/message（模拟「用户在插话中更新任务」）。
+  ownEvents.push({ type: 'user/message', data: { source: { kind: 'user' } } })
+  await gateOutcome(host, execOf('bash', agent))
+  assert.equal(agent.notices.length, 2, `M-N1：插话后必须再提醒一次，实际 ${agent.notices.length} 条`)
+  const text = agent.notices[1]?.content?.[0]?.text ?? ''
+  assert.equal(agent.notices[1]?.source?.form, 'notice', 'M-N1：提醒必须走 notice 通道')
+  assert.match(text, /「bash」/, `M-N1：插话提醒必须点名当次工具 bash，实际「${text}」`)
+  assert.match(text, /(委派|subagent)/, `M-N1：插话提醒必须说明委派/subagent 要求，实际「${text}」`)
+})

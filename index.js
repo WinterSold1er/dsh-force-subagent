@@ -11,9 +11,12 @@
  * task 随 `command/run` 事件持久在 section 里，直到 `off`。不写任何自定义状态。
  * tools/pre-execute：成员侧、flat 模式成员侧与 Lead 侧一律是软门禁（放行 + 投递一次模型可见提醒，复用 agent.inject 通道）；
  * 插件在任何判据下都不返回拒绝结果。监控面 = 「除编排动作（subagent / send_message / wait_agent / todo_write 等）以外的
- * 全部工具」：实现 / 取证 / 执行 / mcp__* 等未枚举工具都按「Lead 亲自下场」处理，每段（每条真人消息之后）派发前与派发后各投递至多一条提醒（每段上限 2 条）并照常放行；
- * read / grep / glob 仅在本 turn 已派发成员后视为「校验产物」而豁免。去重令牌是最后一个 turn/start 的下标 + 阶段（派发前 / 派发后）+ 本轮真人消息条数 N，
- * 同一段内派发前 / 派发后各最多提醒一次，用户插话或新的 turn 开始后重新提醒——「派发过一次」不再构成整轮豁免。
+ * 全部工具」：实现 / 取证 / 执行 / mcp__* 等未枚举工具都按「Lead 亲自下场」处理并照常放行：按阶段（派发前 / 派发后）独立计数，
+ * 每段（每条真人消息之后）首次命中立即提醒，之后每累计 GATE_REMIND_EVERY（3）次受门禁调用再提醒一次（1、4、7…），其余命中静默放行；
+ * read / grep / glob 仅在本 turn 已派发成员后视为「校验产物」而豁免。计数与 self_work_intent 编排型自查声明（非调研任务且少量定向自查有助更好编排 subagents；调研类任务不得调用 → 本段不计数、不提醒）
+ * 都是内存态（WeakMap，宿主重启 / 插件重载即清零，不落盘）：计数键 = 阶段 + 最后一个 turn/start 的下标 + 本轮真人消息条数 N，
+ * 用户插话或新的 turn 开始后键变化、自然从 1 重新计数并再提醒；self_work_intent 段键不匹配（下一条真人消息 / 新 turn）即失效恢复
+ * ——「派发过一次」不再构成整轮豁免。
  * 注入文案与门禁分类都从本步真实工具面派生（systemPrompt 的 context.toolSet / tools/pre-execute 的 exec.toolSet +
  * ctx.tools.definitions(scope, toolSet)），探测不到时降级为标准档文案并 warn 一次，绝不静态断言工具存在。
  */
@@ -62,6 +65,7 @@ const workspaceSchema = () => Schema.object({
   member: routeSchema().default({ ...DEFAULT_ROUTE }),
   subagent: routeSchema().default({ ...DEFAULT_ROUTE }),
   reviewer: optionalRouteSchema().default({ provider: '', model: '' }),
+  engineRestart: optionalRouteSchema().default({ provider: '', model: '' }),
 })
 
 /**
@@ -84,6 +88,7 @@ export const Config = Schema.object({
   member: routeSchema().default({ ...DEFAULT_ROUTE }),
   subagent: routeSchema().default({ ...DEFAULT_ROUTE }),
   reviewer: optionalRouteSchema().default({ provider: '', model: '' }),
+  engineRestart: optionalRouteSchema().default({ provider: '', model: '' }),
   mode: Schema.string().default('nested'),
   workspaces: Schema.dict(workspaceSchema()).default({}),
 }).volatile()
@@ -109,12 +114,12 @@ function normalizeMode(value, fallback, warn) {
 
 /**
  * 半残可选路由只告警一次：同一处配置在每次实时解析里都会重新归一化，逐次 warn 会刷屏。
- * 去重键是「配置位置」，所以全局 reviewer 与某个 workspaces 条目的 reviewer 各算一次。
+ * 去重键是「配置位置」，所以全局 reviewer / engineRestart 与某个 workspaces 条目的同名可选路由各算一次。
  * warn-once 的确切语义：模块级 Set、每进程只提醒一次 —— 同一个配置位置在本进程内第一次半残才告警，
  * 之后无论重新解析多少次（含配置改好后再次半残）都不再重复告警；它不是「每次加载 / 每次解析都提醒」。
  * 跨进程（重启或热重载后重新 apply 插件、模块重新求值）才会重新计数。
  */
-const warnedReviewerConfig = new Set()
+const warnedOptionalRouteConfig = new Set()
 
 /** 字符串去空白后非空才返回，否则 undefined。 */
 function nonEmpty(value) {
@@ -145,7 +150,7 @@ export function normalizeRoute(value, fallback) {
 /**
  * 可选路由归一化：provider 与 model 都是非空字符串才算「配置了」。
  * - 两段都空 / 缺失 / 非法 → undefined：不挂字段，配置结果仍与 DEFAULT_CONFIG 深相等，
- *   审查代码的激活因此回退 member / subagent 路由（面板「留空则回退」的口径）。
+ *   对应类型的激活（审查代码 / 引擎重启）因此回退 member / subagent 路由（面板「留空则回退」的口径）。
  * - 只配了一半（只有 provider 或只有 model）→ 忽略整条路由并 warn-once：
  *   半残配置注入出去就是「provider 配了、模型却是继承值」这种最难排查的错位，绝不注入残缺路由。
  */
@@ -157,16 +162,16 @@ function optionalRoute(value, location, warn) {
   const reasoningEffort = nonEmpty(fields.reasoningEffort)
   if (provider.length === 0 && model.length === 0) return undefined
   if (provider.length === 0 || model.length === 0) {
-    if (!warnedReviewerConfig.has(location)) {
-      warnedReviewerConfig.add(location)
-      warn?.(`可选路由 ${location} 只配置了一半（provider=${provider === '' ? '空' : JSON.stringify(provider)}、model=${model === '' ? '空' : JSON.stringify(model)}），整条已忽略，审查代码的激活回退 member / subagent 路由。`)
+    if (!warnedOptionalRouteConfig.has(location)) {
+      warnedOptionalRouteConfig.add(location)
+      warn?.(`可选路由 ${location} 只配置了一半（provider=${provider === '' ? '空' : JSON.stringify(provider)}、model=${model === '' ? '空' : JSON.stringify(model)}），整条已忽略，对应激活回退 member / subagent 等其它路由。`)
     }
     return undefined
   }
   return reasoningEffort !== undefined ? { provider, model, reasoningEffort } : { provider, model }
 }
 
-/** 配置深合并：缺省/非法值回退默认，workspaces 逐项规范化，永不抛。warn 可选，用于 mode 非法取值与半残 reviewer 路由（均 warn-once）。 */
+/** 配置深合并：缺省/非法值回退默认，workspaces 逐项规范化，永不抛。warn 可选，用于 mode 非法取值与半残可选路由（reviewer / engineRestart，均 warn-once）。 */
 export function resolveConfig(config, warn) {
   const source = unwrapVolatile(config)
   const root = source !== null && typeof source === 'object' ? source : {}
@@ -185,6 +190,9 @@ export function resolveConfig(config, warn) {
       // 工作区 reviewer 同样是可选的：未配就不挂字段，让 resolveRoute 回退全局 reviewer 或 member / subagent。
       const scopedReviewer = optionalRoute(item.reviewer, `workspaces[${JSON.stringify(key)}].reviewer`, warn)
       if (scopedReviewer !== undefined) normalized.reviewer = scopedReviewer
+      // 工作区 engineRestart 同理：未配就不挂字段，回退全局 engineRestart，再回退 member / subagent。
+      const scopedEngineRestart = optionalRoute(item.engineRestart, `workspaces[${JSON.stringify(key)}].engineRestart`, warn)
+      if (scopedEngineRestart !== undefined) normalized.engineRestart = scopedEngineRestart
       workspaces[key] = normalized
     }
   }
@@ -198,6 +206,9 @@ export function resolveConfig(config, warn) {
   // reviewer 未配置时不挂字段：DEFAULT_CONFIG 里没有这个键，resolveConfig({}) 必须仍与它深相等。
   const reviewer = optionalRoute(root.reviewer, 'reviewer', warn)
   if (reviewer !== undefined) resolved.reviewer = reviewer
+  // engineRestart 同理：未配置不挂字段，DEFAULT_CONFIG 深相等契约不变。
+  const engineRestart = optionalRoute(root.engineRestart, 'engineRestart', warn)
+  if (engineRestart !== undefined) resolved.engineRestart = engineRestart
   return resolved
 }
 
@@ -288,8 +299,8 @@ export function workspaceKeyFor(ctx, session) {
 /**
  * 路由解析：工作区覆盖优先，否则回退全局同类路由。
  * member / subagent 一定存在（resolveConfig 逐项补默认），所以这两类永远返回一个完整路由。
- * reviewer 是可选路由：工作区条目没有 → 全局 reviewer；全局也没有 → undefined，
- * 由调用方回退 baseKind（member / subagent）路由。判定口径对三类完全一致，不分叉。
+ * reviewer / engineRestart 是可选路由：工作区条目没有 → 全局同名路由；全局也没有 → undefined，
+ * 由调用方回退 baseKind（member / subagent）路由。判定口径对各可选路由完全一致，不分叉。
  */
 export function resolveRoute(settings, key, kind) {
   if (settings === undefined || settings === null) return undefined
@@ -325,30 +336,154 @@ const REVIEWER_NAME_RE = /^(?:[a-z0-9-]+-)?reviewer(?:-\d+)?$|^(?:code-)?review(
 const REVIEWER_LABEL_RE = /^\s*(?:please\s+)?(?:code[\s_-]*review(?:er)?|review(?:ing)?\s+(?:the\s+|this\s+|that\s+|a\s+|an\s+)?(?:code|diff|pr|changes|impl\w*|patch|commit|pull request)|review(?:ing)?(?:[ \t]*$|[ \t]*[:：(（][ \t]*(?:(?:round|pass|iter|iteration|轮|第|批|次)[ \t]*#?\d+|#?\d+)[)）]?[ \t]*$)|代码审查|审查代码|对抗审查|代码评审|评审代码)(?:$|[\s:：\-—(（])/i
 
 // 排查类 label 判据（与 REVIEWER_LABEL_RE 正交）：只认「无 name、无 agentPreset 命中」时，
-// 整条 label 就是一场排查 / 找问题 / 只读审计——锚定在开头（^\s*(?:please\s+)? 只容忍前置空白与礼貌前缀），
+// label 的主旨就是一场排查 / 找问题 / 只读审计——锚定在开头（^\s*(?:please\s+)? 只容忍前置空白与礼貌前缀），
 // 中文排查 / 找问题 / 只读审计词组 + 英文绑定代码/问题/根因宾语的排查 / 诊断 / 审计 / 排障词组，
-// 词组后紧跟结尾或分隔符（属「宁可漏判」而非「宁可误判」：凡不确定就判 false，回退 member / subagent 路由由宿主负责）。
+// 词组后紧跟结尾或分隔符。
+// A/B 边界（收窄通过新增/修正负向前瞻完成，正向前缀词族不动）：
+//   A 类 = 任务的主旨就是找问题 → reviewer 路由：排查 bug / 根因定位 / 缺陷 / 安全 / 架构审计 / 故障诊断 / 代码问题调查；
+//   B 类 = 实现类任务开工前的前置勘察 / 摸底 / 理解（摸清代码结构、定位相关文件、理解现有实现、调研后再开发）→ 判 false，
+//   仍走预设的成员 / 子代理路由，不得把勘察误判为排查流。
+// 凡不确定就判 false（宁可漏判而非宁可误判），回退 member / subagent 路由由宿主负责。
 // 排他否定前瞻（加在 ^\s*(?:please\s+)? 之后、仅保护本分支）：
 //   1) 中文基础：label 含「排查/定位/诊断/审计/调查 并」或「并 修复/修改/改写/解决/实现/重构/开发」即判 false；
 //      + 分隔符/连接词后直接跟修复/实现动词（如「代码审计：修复 SQL 注入」「问题排查 - 开发新功能」）亦判 false；
-//   2) 英文：分隔符/连词（and / then / to）后紧跟 fix / patch / implement / resolve / refactor / update / edit / develop / build / add 亦判 false，
+//   2) 英文：分隔符/连词（and / then / to / for）后紧跟 fix / patch / implement / resolve / refactor / update / edit / develop / build / add 亦判 false，
+//      且 to / for 之后还可再追加勘察/理解动词（understand / learn / study / inspect / survey / explore / review / prepare / read），
+//      如「investigate the code to understand it」「audit codebase to review it」「investigate the codebase to prepare for refactor」；
 //      或 bug / issue / error / crash / failure 后紧跟 fix / fixes / fixing / patch / patching 亦判 false；
-//   3) 开发对象词拦截：20 个中文前缀 / 英文短语组后紧跟 [ \t]* + 开发对象词（中文工具/面板/按钮/页面/功能/能力/脚本/系统/平台/服务/插件/开发/实现/修复/改造/重构；
-//      英文 tool/tools/panel/panels/button/buttons/page/pages/feature/features/capability/capabilities/script/scripts/ui/dashboard/dashboards/log/logs/widget/widgets/module/modules）亦判 false。
+//   3) 开发对象词拦截：20 个中文前缀 / 英文短语组后紧跟冒号/空白/破折号 + 开发对象词（中文工具/面板/页面/功能/能力/脚本/系统/平台/服务/插件/开发/实现/修复/改造/重构，15 项；
+//      英文 tool/.../modules）亦判 false——连接符容忍冒号/空白/破折号，
+//      否则「只读审计: 面板」「代码排查: 工具开发」「代码审计: 功能开发」会漏网；
+//      「按钮」不静态排除（避免误杀 A 类正例「问题排查：按钮无响应」），仅在紧跟开发/实现类对象词（工具/面板/页面/功能/能力/脚本/系统/平台/服务/插件/组件/开发/实现/修复/改造/重构）时由紧邻前瞻⑤之后的条件前瞻拦下，不静态并入上面的 15 词。
+//   4) 勘察/理解意图拦截（B 类）：label 含中文勘察动词族（勘察|摸底|调研|摸清|探查|探索|了解|熟悉|读懂|通读|梳理|初步掌握|先看一下|先看一下这个|看一下|看一眼）、
+//      中文结构/现状对象（代码结构|结构|架构|现有实现|实现细节|现状|方案；「设计」刻意不收录，见下方词表注释）、
+//      英文勘察动词族（recon|explore|survey|understand|familiarize|look into|inspect|assess|prepare|learn|walk through|read through）、
+//      英文结构对象（structure|design|architecture|implementation details|how\s+\S+\s+works|codebase structure）之一即判 false。
+//      注：结构对象不要求勘察动词配合——否则「只读审计 一下现有实现」这类无显式勘察动词的摸底 label 会漏网；A 类正例与 R18 反例都不含结构对象 / 勘察动词，不会误判。
 const REVIEWER_INVESTIGATION_ZH_PREFIX = '问题排查|故障排查|缺陷排查|根因排查|代码排查|排查问题|排查故障|排查缺陷|排查根因|找问题|查找问题|定位问题|根因分析|故障诊断|代码诊断|代码审计|安全审计|架构审计|只读审计|只读排查'
 const REVIEWER_INVESTIGATION_EN_PREFIX = '(?:(?:code|security|architecture|root[\\s_-]*cause)\\s+(?:audit|investigation|triage|diagnosis|troubleshooting)|(?:investigat|diagnos|audit|troubleshoot)(?:e|ing)?\\s+(?:the\\s+|this\\s+|that\\s+|a\\s+|an\\s+)?(?:code|codebase|repo|repository|diff|pr|changes|bug|bugs|issue|issues|error|errors|crash|crashes|failure|failures|root[\\s_-]*cause|problem|problems))'
+// 勘察 / 理解意图词表（B 类：实现任务开工前的勘察 / 摸底 / 理解 —— 摸清代码结构、定位文件、理解现有实现，主旨不是找问题）
+const REVIEWER_RECON_ZH_VERBS = '勘察|摸底|调研|摸清|探查|探索|了解|熟悉|读懂|通读|梳理|初步掌握|先看一下|先看一下这个|看一下|看一眼'
+// 「模块」「设计」刻意不收录进结构对象词表：它们是分析对象名的高频组成部分（「代码审计：日志采集模块」是对该模块做分析、
+// 「代码审计：instrument 埋点设计」「代码审计：压测工具设计」是对 X 的设计做审查，都属 A 类排查 / 审计正例），
+// 静态收录会把这类纯分析 label 误拦成勘察回退默认路由；
+// B 类反例「代码排查: 先看一下这个模块」由勘察动词族（看一下）兜住，「了解设计 / 熟悉设计 / 梳理设计 / 摸底设计」类
+// 勘察意图由勘察动词族（了解|熟悉|梳理|摸底|调研…）兜住，其余结构 / 现状对象不受影响。
+const REVIEWER_RECON_ZH_OBJECTS = '代码结构|结构|架构|现有实现|实现细节|现状|方案'
+const REVIEWER_RECON_EN_VERBS = 'recon\\b|explore|survey|understand|familiarize|look into|inspect|assess|prepare\\b|learn|walk through|read through'
+const REVIEWER_RECON_EN_OBJECTS = 'structure|design|architecture|implementation details|how\\s+\\S+\\s+works|codebase structure'
+// 修 / 实现动词与勘察 / 理解动词共用一套英文前瞻（收窄一律通过新增/修正负向前瞻完成，正向前缀词族不动）
+const REVIEWER_FIX_VERBS = 'fix|patch|implement|resolve|refactor|update|edit|develop|build|add'
+const REVIEWER_RECON_VERBS_EN = 'understand|learn|study|inspect|survey|explore|review|prepare|read'
 // 复合修复/实现拦截与开发对象词拦截均为「^...(?:前瞻)*(?:前缀)(?:结尾/分隔符)」形式，无嵌套量词：
 // [\s\S]* 只做线性回溯，50,000 字符基准实测 < 10ms（见 tests / 本轮验证）。
 const REVIEWER_INVESTIGATION_LABEL_RE = new RegExp(
   '^\\s*(?:please\\s+)?' +
   '(?![\\s\\S]*(?:(?:排查|定位|诊断|审计|调查)并|并(?:修复|修改|改写|解决|实现|重构|开发)))' +
   '(?![\\s\\S]*(?:[:：\\-—,/&、，]|然后|再)[ \\t]*(?:修复|修改|改写|解决|实现|重构|开发))' +
-  '(?![\\s\\S]*(?:[:：\\-—,/&]|\\b(?:and|then|to)\\b)[ \\t]*(?:fix|patch|implement|resolve|refactor|update|edit|develop|build|add)\\b)' +
+  '(?![\\s\\S]*(?:[:：\\-—,/&]|\\b(?:and|then|to|for)\\b)[ \\t]*(?:(?:the|a|an)\\s+)?(?:' + REVIEWER_FIX_VERBS + '|' + REVIEWER_RECON_VERBS_EN + ')\\b)' +
   '(?![\\s\\S]*\\b(?:bug|issue|error|crash|failure)\\s+(?:fix|fixes|fixing|patch|patching)\\b)' +
-  '(?![\\s\\S]*(?:' + REVIEWER_INVESTIGATION_ZH_PREFIX + ')[ \\t]*(?:工具|面板|按钮|页面|功能|能力|脚本|系统|平台|服务|插件|开发|实现|修复|改造|重构))' +
-  '(?![\\s\\S]*(?:' + REVIEWER_INVESTIGATION_EN_PREFIX + ')[ \\t]*(?:tool|tools|panel|panels|button|buttons|page|pages|feature|features|capability|capabilities|script|scripts|ui|dashboard|dashboards|log|logs|widget|widgets|module|modules)\\b)' +
+  '(?![\\s\\S]*(?:' + REVIEWER_INVESTIGATION_ZH_PREFIX + ')[\\s:：\\-—]*(?:工具|面板|页面|功能|能力|脚本|系统|平台|服务|插件|开发|实现|修复|改造|重构))' +
+  '(?![\\s\\S]*(?:' + REVIEWER_INVESTIGATION_ZH_PREFIX + ')[\\s:：\\-—]*按钮[\\s:：\\-—]*(?:工具|面板|页面|功能|能力|脚本|系统|平台|服务|插件|组件|开发|实现|修复|改造|重构))' +
+  '(?![\\s\\S]*(?:' + REVIEWER_INVESTIGATION_EN_PREFIX + ')[\\s:：\\-—]*(?:tool|tools|panel|panels|button|buttons|page|pages|feature|features|capability|capabilities|script|scripts|ui|dashboard|dashboards|log|logs|widget|widgets|module|modules)\\b)' +
+  '(?![\\s\\S]*(?:' + REVIEWER_RECON_ZH_VERBS + '|' + REVIEWER_RECON_ZH_OBJECTS + '|' + REVIEWER_RECON_EN_VERBS + '|' + REVIEWER_RECON_EN_OBJECTS + '))' +
   '(?:' + REVIEWER_INVESTIGATION_ZH_PREFIX + '|' + REVIEWER_INVESTIGATION_EN_PREFIX + ')' +
   '(?:$|[\\s:：\\-—(（])',
+  'i'
+)
+
+// 实操动词排他判据（三段语义，用户原话为唯一判据）：
+//   「进行实操的模型都是用默认的 subagent 模型，那种靠瞪眼把问题瞪出来的任务才使用审查模型。」
+//   1) 纯「瞪眼」分析型（只读代码 / 看 diff / 纯推理找问题，不跑命令、不复现、不改文件）→ reviewer 路由（审查代码模型）；
+//   2) 实操型（跑命令、复现、抓日志、读运行时输出、跑测试、连服务调试、改代码）→ 默认 member / subagent 模型；
+//   3) 实现任务开工前的勘察 / 摸底 / 理解 → 默认模型。
+// 为什么实操必须走默认模型：误判的代价不对称——假阳性会把要跑命令、复现、抓日志的成员送进「审查代码模型」
+// （审查模型只适合纯推理，实操成员进去干不动活，正是用户投诉的「实操子代理被送进审查模型」）；
+// 假阴性只是回退默认 member / subagent 路由，安全。与上方 REVIEWER_INVESTIGATION 判据同一口径：
+// label 任意位置命中任一实操动词即判 false，不再看审查 / 排查前缀（前缀词族放行实操宾语正是此前误命中 true 的根因）。
+// 只作用于 label 分支（无 name、无 agentPreset 命中）；name / agentPreset 分支在其之前已返回，R9 name 优先契约不受影响。
+// 动词必须带宾语（或属工具专名）——避免把代码标识符 / 模块名误判为实操动作：终审残差 B 的根因正是裸动词把
+// 「debug 模块」「observer 模式」「run 循环」「trace 采样」「调试器」「复现步骤」「重启后状态」这类代码标识符
+// 当成了实操动词，把纯分析任务误杀出 reviewer 路由（如「代码审查：debug 模块的实现」应判 true）。
+//   · 英文动词族一律与明确实操宾语配对（run the failing tests / debug the crash / reproduce the bug / trace the
+//     request / restart the service / observe the logs / profile the memory…），宾语前容忍冠词与至多两个形容词；
+//     裸词只保留本身即实操的词：工具专名（curl / gdb / strace）、attach / instrument / execut、collect|capture…logs、
+//     stress-test、node *.js、perf record|top|stat；profiling 另带介词语境兜底（with / by / via / using profiling——
+//     靠瞪眼不会「profiling」，investigate crash with profiling 仍是实操）。
+//   · 实操宾语必须覆盖测试类型与包管理器命令：中文动词族 跑|运行|执行 的宾语表除 测试|用例|脚本|命令|程序|压测 外，
+//     还须含 e2e|集成测试|集成用例|单元测试|单元用例|回归测试|冒烟测试|全量测试|接口测试——「跑一下 e2e」「跑单元测试」
+//     「运行集成测试」「执行 npm test」都是明显实操；动词与宾语之间容忍 一下|一遍|个|几|全部|所有 等量词与空白；
+//     执行另绑包管理器 / 构建命令（npm|pnpm|yarn|pytest|node|go test|make|mvn|gradle|./…）；
+//     连库调试是实操：连(上)? 数据库|db|mysql|postgres|redis|mongodb|中间件；perf 除 record|top 外还有 stat。
+//   · 中文动词族并对标识符形态加否定前视：
+//     调试(?![器]) 放过「调试器」、复现(?![步骤]) 放过「复现步骤」、断点(?!(?:逻辑|续)) 放过「断点逻辑 / 断点续传」、
+//     采样(?!(?:逻辑|率)) 放过「采样逻辑 / 采样率计算」（「用 perf 采样」的采样后不是率，仍照判实操）、
+//     重启绑定服务类宾语（重启服务 / 重启进程…）放过「重启后状态恢复逻辑」。
+//   · 裸词必须排除标识符语境：部署 / 压测 / 加日志 / 抓包 / attach / instrument / curl / gdb / strace 这些词同时是
+//     代码标识符与审查对象的高频成分（「代码审查：attach 钩子实现」「代码审查：curl 封装实现」「代码审查：部署配置审查」
+//     「代码审计：压测工具设计」「代码审计：instrument 埋点设计」都是纯审查而非实操），
+//     故对其加负向前瞻：词后 6 字符内一旦出现标识符类名词
+//     （模块|实现|设计|封装|钩子|hook|wrapper|helper|类|函数|方法|组件|配置|方案|率|续传|逻辑）即不判实操；
+//     排除只认「词 + 近邻标识符名词」，「部署到测试环境复现」「压测复现内存泄漏」「用 strace 跟一下」等近邻没有
+//     标识符名词的实操仍照判 false，不会矫枉过正。
+// 结构性判据（S1–S5，本轮新增）：为何从「动词 + 宾语枚举」改为结构性判据——
+//   枚举判据的宾语表（e2e|集成测试|单元测试|测试|用例|脚本|命令|程序|压测…）永远补不完：终检证明补了
+//   e2e/集成/单元仍漏「跑 smoke test」「执行 cargo test」「用 ab 压一下服务」「top 看 CPU」——
+//   runner（cargo/bazel/jest/phpunit/…）、CLI 工具（top/netstat/wrk/…）、英文测试类型词是开放集合，
+//   枚举永远列不全，而漏判代价不对称（实操成员被送进审查模型）。结构性判据 = 有界、可证、线性回溯的模式：
+//   S1 动词 + ASCII 命令串：跑|运行|执行 后接 1–3 个 ASCII token（[a-zA-Z0-9._/-]，含 . / - 以覆盖 ./x.sh
+//      与路径），后接分隔符/结尾前瞻——任意 runner 都命中，无需枚举 runner；token 类仅 ASCII，
+//      「执行 呢」之类绝不命中。token 串必须写成 [tok]+(?:\s+[tok]+){0,2}（\s+ 强制真实分隔）：
+//      天真的 (?:[tok]+\s*){1,3} 允许 \s* 取空，同一段长 ASCII 串可被组合式切分，失败时 O(n²) 级回溯爆炸；
+//      此写法失败回溯对 token 长度线性（50k 单 token 失败形态实测验证）。
+//   S2 CLI 工具专名组：perf/strace/ltrace/gdb/lldb/curl/wget/ab/wrk/hey/siege/jmeter/locust/k6/vegeta/
+//      tcpdump/wireshark/tshark/top/htop/atop/vmstat/iostat/netstat/ss/lsof/sar/dstat/traceroute/ping/dig/nslookup
+//      本身即实操（无需宾语）；右边界用 (?![\w-]) 而非 \b，防 top-level 这类连字符标识符被拆出工具名；
+//      裸词必须排除标识符语境：词后 6 字符内出现 REVIEWER_IDENTIFIER_CONTEXT（标识符成分词 + 分析类名词，
+//      与 S3 共用同一常量）即不判实操——「代码审查：top 模块的实现」是审查对象不是命令，
+//      「问题排查：top 看 CPU」才是实操；「代码审查：netstat 输出解析」词后是分析名词（输出 / 解析），
+//      同样是审查对象而非跑 netstat。
+//   S3 英文测试类型词组：unit/integration/e2e/smoke/regression/performance/benchmark/load/stress/acceptance
+//      + tests/testing/suite/run/specs——「run integration test」「stress test」无需逐词枚举测试类型；
+//      同款标识符语境排除窗（与 S2 共用 REVIEWER_IDENTIFIER_CONTEXT）：「代码审查：unit test 的组织方式」
+//      词后 6 字符内是分析名词（组织），审查的是测试的组织方式，不是「跑 unit test」实操；
+//      「问题排查：跑 smoke test」词后无分析名词，照判实操（S4 亦兜底）。
+//   S4 中文动词 + 英文测试名：跑|运行|执行 + unit/integration/e2e/smoke/regression/benchmark/performance（± test）
+//      ——「跑 smoke test」「执行 performance」命中。
+//   S5 口语实操：抓(一下|个)包、压一下/压一压/打一下/打流量/施压——同样带标识符语境排除窗
+//      （「代码审计：抓包钩子设计」是审查抓包钩子的设计而非抓包；「问题排查：抓包」是实操）。
+//      注：S5 与 W1（抓包|加日志|压测|部署 中文窗）、W2（curl / strace / gdb / attach / instrument 中文窗）
+//      的排除窗维持原词表，不并入 REVIEWER_IDENTIFIER_CONTEXT 的分析类名词——「抓一下包看输出」
+//      「压一下服务看输出」是跑命令读输出的实操，扩窗会把它们放过（代价不对称：假阳性有害、假阴性安全）。
+// 中文宾语表保留（它是中文动词的宾语侧，有界且条目少），本轮补「单元」（「跑单元」缩写是终检类别反例）；
+// 枚举的漏网由 S1–S5 兜底：任何「动词 + 命令状宾语」形态都被结构性判据接住。
+// 修改 / 改代码族带定长否定前视（lookbehind）：「不修改代码 / 禁止修改代码 / 不要改代码」这类只读约束是纯分析而非实操，
+// 仍须判 true（R17 正例「问题排查：只读取证，不修改代码」）；漏拦否定式属假阴性，回退默认路由，安全方向。
+// 所有量词有界或单段线性（\w* / \S* / \s* 均为单段线性回溯，无嵌套无界量词；标识符语境排除窗 [\s\S]{0,6} 定长；
+// S1 token 串以 \s+ 强制真实分隔，失败回溯对 token 长度线性而非组合式切分），
+// 100,000 字符超长输入（含实操词、重复「不修改代码」、50k ASCII token）实测 < 10ms（见验收）。
+// S2 / S3 共用「标识符 / 分析语境」排除词表（常量引用，天然同步；窗口 [\s\S]{0,6} 定长，无回溯放大）：
+//   · 为什么共用：S2 的工具专名（netstat / top / gdb…）与 S3 的英文测试词组（unit test / smoke test…）
+//     都可能只是被审查的代码标识符而非实操动作——「代码审查：netstat 输出解析」「代码审查：unit test 的
+//     组织方式」都是纯分析；两侧必须同一套语境词表，否则同一类「标识符 + 分析名词」形态会因判据不同而侧漏
+//     （S2 已扩窗放过、S3 无窗误杀，正是本轮两类残余误杀的根因）。
+//   · 词表构成：标识符成分词（模块 / 实现 / 设计 / 封装 / 钩子 / 类 / 函数 / 方法 / 组件 / 配置 / 方案 / 率 /
+//     续传 / 逻辑 + hook / wrapper / helper + 英文 module / implementation / design / class / function / method /
+//     listener）+ 本轮补入的分析类名词（输出 / 解析 / 组织 / 分层 / 覆盖 / 含义 / 语义 / 命名 / 写法 / 原理 / 机制 / 报表）。
+//   · 分析类名词逐条验证（15 个候选 × false 侧全语料 164 条 + 疑似实操探针，模拟加词实测）：
+//     15 个候选对 false 侧全语料（20 实操 + 4×25 矩阵 + 既有 false 组）均零破坏；
+//     12 个入表——输出 / 解析 / 组织 / 分层 / 覆盖 5 个为修复所必需（分别对应「netstat 输出解析」与 S3 三条），
+//     含义 / 语义 / 命名 / 写法 / 原理 / 机制 / 报表 7 个无实操探针翻转（「netstat 看含义」类形态本身即分析而非实操）；
+//     结构 / 统计 / 指标 3 个被否决——探针实测会放过「tcpdump 看包结构」「vmstat 统计内存」「top 看指标」
+//     这类跑命令读输出的实操，违反「不得放过实操」的代价不对称原则。
+const REVIEWER_IDENTIFIER_CONTEXT = '模块|实现|设计|封装|钩子|hook|wrapper|helper|类|函数|方法|组件|配置|方案|率|续传|逻辑|module|implementation|design|class|function|method|listener|输出|解析|组织|分层|覆盖|含义|语义|命名|写法|原理|机制|报表'
+
+const REVIEWER_HANDSON_LABEL_RE = new RegExp(
+  '复现(?![步骤])|(?:跑|运行|执行)(?:一下|一遍|个|几|全部|所有)?\\s*(?:e2e|集成测试|集成用例|单元测试|单元用例|单元|回归测试|冒烟测试|全量测试|接口测试|测试|用例|脚本|命令|程序|压测)|执行(?:一下)?\\s*(?:npm|pnpm|yarn|pytest|node|go\\s+test|make|mvn|gradle|\\.\\/\\S+)|执行一下|(?:抓包|加日志|压测|部署)(?![\\s\\S]{0,6}(?:模块|实现|设计|封装|钩子|hook|wrapper|helper|类|函数|方法|组件|配置|方案|率|续传|逻辑))|抓.{0,8}日志|看.{0,6}日志|读.{0,6}日志|打印.{0,10}日志|采集.{0,8}日志|加(?:个|些)?打印|调试(?![器])|断点(?!(?:逻辑|续))|压力测试|重启(?:一下|一次)?(?:服务|服务器|应用|程序|进程|容器)|连上.{0,6}服务器|连(?:上)?\\s*(?:数据库|db|mysql|postgres|redis|mongodb|中间件)|观察.{0,10}现象|观察.{0,10}日志|(?<![不别勿没未非修])(?<!禁止)(?<!不要)(?<!不用)(?<!不可)(?<!不得)(?<!无需)(?<!无须)(?<!不许)(?:修改|改)代码|采样(?!(?:逻辑|率))|(?:curl|\\bstrace\\b|\\bgdb\\b|\\battach\\b|\\binstrument\\w*)(?![\\s\\S]{0,6}(?:模块|实现|设计|封装|钩子|hook|wrapper|helper|类|函数|方法|组件|配置|方案|率|续传|逻辑))|\\bstress[\\s-]*test\\w*|\\bexecut\\w*|\\bcollect\\w*.{0,15}\\blogs?\\b|\\bcaptur\\w*.{0,15}\\blogs?\\b|\\breproduc\\w*\\s+(?:the\\s+|this\\s+|that\\s+|a\\s+|an\\s+)?(?:bug|issue|error|crash|failure|timeout|problem|behaviou?r|500|regression)|\\brun(?:ning)?\\s+(?:(?:the|a|an|this|that)\\s+)?(?:\\w+\\s+){0,2}?(?:tests?|suites?|scripts?|commands?|builds?|lint|specs?|e2e|unit)\\b|\\bdebug(?:ging)?\\s+(?:the\\s+|this\\s+|that\\s+|a\\s+|an\\s+)?(?:crash|issue|error|bug|service|process|handler|app|server|test|code|build)\\b|\\btrac\\w*\\s+(?:the\\s+|a\\s+|an\\s+|this\\s+)?(?:request|calls?|process|execution|flow)\\b|\\brestart\\w*\\s+(?:the\\s+|a\\s+|an\\s+)?(?:service|server|app|process|daemon|container)\\b|\\bobserv\\w*\\s+(?:the\\s+|a\\s+|an\\s+)?(?:behaviou?r|logs?|output|response|failure)\\b|\\bprofil\\w*\\s+(?:the\\s+|a\\s+|an\\s+)?(?:memory|cpu|performance|flamegraph|app|process|allocation)\\b|\\b(?:with|by|via|using)\\s+profil\\w*\\b|\\bperf\\s+(?:record|top|stat)\\b|\\bnode\\s+\\S*\\.js\\b|(?:跑|运行|执行)(?:一下|一遍|个|几|全部|所有)?\\s*[a-zA-Z0-9._\\/\\-]+(?:\\s+[a-zA-Z0-9._\\/\\-]+){0,2}(?=[\\s:：，,。]|$)|\\b(?:perf|strace|ltrace|gdb|lldb|curl|wget|ab|wrk|hey|siege|jmeter|locust|k6|vegeta|tcpdump|wireshark|tshark|top|htop|atop|vmstat|iostat|netstat|ss|lsof|sar|dstat|traceroute|ping|dig|nslookup)(?![\\w-])(?![\\s\\S]{0,6}(?:' +
+  REVIEWER_IDENTIFIER_CONTEXT +
+  '))|\\b(?:unit|integration|e2e|smoke|regression|performance|benchmark|load|stress|acceptance)\\s+(?:tests?|testing|suite|run|specs?)\\b(?![\\s\\S]{0,6}(?:' +
+  REVIEWER_IDENTIFIER_CONTEXT +
+  '))|(?:跑|运行|执行)\\s*(?:一下\\s*)?(?:unit|integration|e2e|smoke|regression|benchmark|performance)\\s*(?:test|tests)?|抓(?:一下|个)?包(?![\\s\\S]{0,6}(?:模块|实现|设计|封装|钩子|hook|wrapper|helper|类|函数|方法|组件|配置|方案|率|续传|逻辑|module|implementation|design|class|function|method|listener))|(?:压一下|压一压|打一下|打流量|施压)(?![\\s\\S]{0,6}(?:模块|实现|设计|封装|钩子|hook|wrapper|helper|类|函数|方法|组件|配置|方案|率|续传|逻辑|module|implementation|design|class|function|method|listener))',
   'i'
 )
 
@@ -368,10 +503,55 @@ export function isReviewerActivation(spec, request) {
 
   const label = typeof spec?.label === 'string' ? spec.label.trim() : ''
   if (label === '') return false
+  // 实操排他先于审查 / 排查判据：label 任意位置命中实操表达（复现 / 跑测试 / 抓日志 / 调试 / 压测 / 部署 /
+  // 重启服务 / 修改代码 / curl / reproduce the bug / run the tests / debug the crash / profile the memory…——
+  // 动词必须带宾语或属工具专名，避免把代码标识符误判为实操，详见 REVIEWER_HANDSON_LABEL_RE 注释）就是实操任务——
+  // 用户唯一判据：进行实操的模型都用默认的 subagent 模型——直接判 false 回退默认 member / subagent 路由，
+  // 不再看审查 / 排查前缀，否则要跑命令、抓日志的成员会被送进审查代码模型。
+  // 只作用于本分支：name / agentPreset 已在上面返回，name 优先契约（R9）不受影响。
+  if (REVIEWER_HANDSON_LABEL_RE.test(label)) return false
   // 未命名激活把 reviewer 直接写在 label 里（宿主允许 label 就是成员名）时同样算审查任务；
   // 仍然只认整条 label 就是一个 reviewer 名字，不做子串匹配。
   // 两条判据都必须锚定：任何一条都不许退化成「label 里某处出现 code review」。
   return REVIEWER_LABEL_RE.test(label) || REVIEWER_INVESTIGATION_LABEL_RE.test(label) || REVIEWER_NAME_RE.test(label.toLowerCase())
+}
+
+/**
+ * 引擎重启激活的识别（engineRestart 路由的判据）。与 isReviewerActivation 同一套三段判定
+ * （name → agentPreset → label），同样从严到宽：REVIEWER_NAME_RE 与 ENGINE_RESTART_NAME_RE
+ * 互不命中对方家族的普通名字（engine-restart 系名字绝不命中 reviewer 判据，反之亦然）；
+ * 唯一交叠是 engine-restart-reviewer / reviewer-engine-restart 这类复合名——两者都命中时
+ * apply 内先判 engineRestart，判定确定性由该顺序保证。
+ * 1) 显式给了 name：只认名字本身——engine-restart、engine-restart-minor、engine-restart-major、
+ *    engine-restart-2、engine-restart-basalt（连字符 kebab 作用域后缀均可）。给了非引擎重启的
+ *    名字就是明确的命名意图，即使 label 写着「重启引擎」也不改判——名字优先，且 name 不可命中时绝不回落到 label。
+ * 2) 没有 name 命中时看 request.agentPreset（宿主 preset id 与成员名同一套语法）；preset 不命中时
+ *    仍看 label（与 reviewer 的 R10 口径一致：preset 是弱信号）。
+ * 3) 才看 label，且只认「这条 label 自身以引擎重启指令开头」的写法：锚定在开头
+ *    （^\s*(?:please\s+)? 只容忍前置空白与礼貌前缀），engine…restart 词组之后紧跟结尾或分隔符。
+ *    「restart the engine」「重启 worker-1」「engine-restartx」等一律不命中。
+ *    误判代价不对称：假阳性把普通子代理送进引擎重启专用模型（不合意图），假阴性只是回退该激活
+ *    原本的 member / subagent 路由（安全），所以判据严格优先、宁可漏判。
+ */
+const ENGINE_RESTART_NAME_RE = /^(?:[a-z0-9-]+-)?engine-restart(?:-[a-z0-9]+)*$/
+// label 判据锚定在开头：^\s*(?:please\s+)? 只容忍前置空白与礼貌前缀，不是放宽子串匹配。
+const ENGINE_RESTART_LABEL_RE = /^\s*(?:please\s+)?engine[\s_-]*restart(?:$|[\s:：\-—(（])/i
+
+/**
+ * @param spec - 宿主 SubagentActivationSpec（rc.2 扁平形状：name? / label / provider 同在顶层）。
+ * @param request - 与 spec 同源或它的 request 包装；只用其中的 agentPreset 作为身份线索。
+ * @returns 是否应按 engineRestart 路由注入模型。
+ */
+export function isEngineRestartActivation(spec, request) {
+  const name = normalizedName(spec?.name)
+  if (name !== '') return ENGINE_RESTART_NAME_RE.test(name)
+
+  const preset = normalizedName(request?.agentPreset)
+  if (preset !== '' && ENGINE_RESTART_NAME_RE.test(preset)) return true
+
+  const label = typeof spec?.label === 'string' ? spec.label.trim() : ''
+  if (label === '') return false
+  return ENGINE_RESTART_LABEL_RE.test(label)
 }
 
 /** 宿主 Session 的 id：Session.id 与 SessionHeader.id 同源（core/session/src/types.ts:95 起）。 */
@@ -712,17 +892,18 @@ const dispatchHint = (caps) => {
  * Lead 提醒里的门禁规则：明确「派发过也不整轮豁免」，并给出只含真实工具名的出路。
  * 不枚举取证 / 实现工具名——被点名的工具由提醒正文按当次真实调用给出。
  */
-const leadGateSentence = (caps) => `【Lead 委派提醒，每轮都会生效】你自己动取证 / 实现 / 执行类工具（含 mcp__* 等插件工具）时，无论本轮是否已经派发成员，每段（每条真人消息之后）派发前与派发后各最多收到一条前缀 [team-gate] 的提醒（每段上限两次），工具照常执行；只有 read / grep / glob 在本轮已派发后视为校验、不再提醒。正确做法：${planningHint(caps)}，${dispatchHint(caps)}。用户插话或收到新消息开新一轮后同一判据会再提醒一次。`
+const leadGateSentence = (caps, optOutReady = false) => `【Lead 委派提醒，每轮都会生效】你自己动取证 / 实现 / 执行类工具（含 mcp__* 等插件工具）时，无论本轮是否已经派发成员，每段（每条真人消息之后）首次命中受门禁工具立即收到一条前缀 [team-gate] 的提醒，之后每累计 ${GATE_REMIND_EVERY} 次受门禁调用会再提醒一次，工具照常执行；只有 read / grep / glob 在本轮已派发后视为校验、不再提醒。正确做法：${planningHint(caps)}，${dispatchHint(caps)}。用户插话或收到新消息开新一轮后同一判据会再提醒一次。${optOutReady ? `仅在按系统提示【先判断：自己先调研还是直接派发】得出「任务不是调研类且你少量定向调研有助更好编排 subagents」时，才可调用 ${SELF_WORK_TOOL}({ reason }) 声明并关闭本段提醒（下一条真人消息后自动恢复）；调研 / 排查 / 对比 / 评估类任务必须派发 subagents，不得调用；忘记委派时不要调用。` : ''}`
 
 /** Lead nudge；关闭强制委派时由 promptText 返回空串。 */
-const leadNudge = (caps) => {
+const leadNudge = (caps, optOutReady = false) => {
   if (delegationTier(caps) === 'none') {
     return '本会话已启用 Agent-Team 强制委派提示（/using-agent-team off 可关闭），但本会话没有探测到委派工具（subagent / subagent_fork 都不可用）：没有委派能力，直接执行任务即可，不要声称已派发成员，也不要调用不存在的委派工具。若宿主本应提供委派能力，检查 subagent 服务是否加载与派发深度上限（maxDepth）；门禁只做提醒、不阻断任何工具调用。'
   }
-  const parts = ['本会话已启用 Agent-Team 强制委派提示（/using-agent-team off 可关闭）。Lead：不要独自实现；']
+  const parts = ['本会话已启用 Agent-Team 强制委派提示（/using-agent-team off 可关闭）。Lead：不要独自完成整个任务；']
+  parts.push(`【先判断：自己先调研还是直接派发】收到任务后，在调用任何工具前先按下面顺序逐项判断、再行动（有步骤、有条理地思考后再做判断）：① 任务本身是否属于调研 / 排查 / 对比 / 评估 / 资料检索 / 技术咨询？是 → 必须把工作拆成子任务交给 subagents 去做，你不先自行调研。② 不是调研类（实现、修改、配置、部署、修复等）→ 再判断：为拆出互不依赖的小任务并写清范围，你还缺哪些关键信息（模块边界 / 现有实现 / 写范围 / 依赖）？你先做少量定向调研能否显著帮助更好地拆分与编排 subagents？能 → 只做编排必需的最小范围调研（不顺手把任务做完），随后立即派发；不能 → 直接派发。${optOutReady ? `③ 只有第 ② 步得出「需要」时才可调用 ${SELF_WORK_TOOL}（reason 写明：任务类型、缺少的编排信息、自查范围、自查后如何拆分派发），本段提醒关闭（下一条真人消息后自动恢复）；调研类任务不得调用 ${SELF_WORK_TOOL}。` : '③ 若选择自己先调研，只做编排必需的最小范围调研，随后立即派发；调研类任务不得自己先调研。'}以上【先判断】三步逐项过完再行动。`)
   parts.push(`${planningHint(caps)}，`)
   parts.push(`${dispatchHint(caps)}；`)
-  parts.push('开发类任务中审查代码的成员 / 子代理建议命名为 reviewer（如 name: "reviewer"）；若任务一开始就是找问题、排查、诊断或只读审计（而非先开发再审查），派出的所有成员 / 子代理角色都必须是审查员（全部命名为 reviewer / reviewer-1 / reviewer-2 或 *-reviewer，无 name 的 workflow 等以「审查代码:」或「问题排查:」前缀命名 label），以统一分配审查代码模型。')
+  parts.push('开发类任务中审查代码的成员 / 子代理建议命名为 reviewer（如 name: "reviewer"）；只有纯"瞪眼"分析型的子代理（只读代码、看 diff、纯推理找问题，不跑命令、不复现、不改文件）才命名为 reviewer / reviewer-1 / *-reviewer 以分配审查代码模型；要跑命令、复现、抓日志、跑测试、连服务调试或改代码的实操型排查，以及实现任务开工前的勘察 / 摸底，一律用普通命名（worker-1、debugger、investigator 等）走预设成员 / 子代理模型；严禁把整支队伍统一命名 reviewer。无 name 的 workflow 等纯分析型任务以「代码审查:」「代码审计:」这类明确的分析型前缀命名 label。')
   parts.push(`然后先推进可做的工作，${waitAdvice(caps)}，收到结果立即处理；你只做架构、拆解、调度、仲裁与最终验收，细节实现全部派发。`)
   if (caps.send === true) parts.push(`派活与追问统一用 ${TOOL_MARKERS.send}({ agent: 成员名, message: 内容 })。`)
   parts.push(caps.list === true
@@ -735,7 +916,7 @@ const leadNudge = (caps) => {
     : caps.interrupt === false
       ? `成员交回结果后不再${wakePhrase(caps)}、不复活已完成成员；${relaunchPhrase(caps)}承接新活。本会话没有中断成员的工具，不要声称中断或删除成员。`
       : `成员交回结果后不再${wakePhrase(caps)}、不复活已完成成员；${relaunchPhrase(caps)}承接新活。本会话是否提供中断成员的工具未确认，不要声称中断或删除成员。`)
-  parts.push(leadGateSentence(caps))
+  parts.push(leadGateSentence(caps, optOutReady))
   return parts.join('')
 }
 
@@ -781,7 +962,7 @@ const memberNudge = (caps, mode) => {
     .filter((entry) => entry !== '').join(' / ')
   const parts = [`${head}本会话的 Lead 已启用强制委派提示（/using-agent-team off 可关闭）：除编排类与只读工具（${orchestration} / job_* / skill / read / grep / glob）外，其余工具会被门禁放行但立即提醒，仍必须委派；你只是编排者，加载必需技能后，本轮第一个业务工具调用必须是委派，拆分子任务（写范围互斥）后单轮批量派发`]
   parts.push(board ? `并在 ${board} 登记；` : '；')
-  parts.push('若当前任务属于代码审查或找问题 / 排查 / 只读审计类工作，派出的下级子代理角色也必须全员设为审查员（name 用 reviewer / reviewer-1 / *-reviewer，无 name 的 workflow 等以审查或排查前缀开头命名 label），以分配审查代码模型；')
+  parts.push('判断标准逐成员适用：只有纯"瞪眼"分析型的下级子代理（只读代码推理，不跑命令、不复现、不改文件）才设为审查员（name 用 reviewer / reviewer-1 / *-reviewer）；要跑命令、复现、抓日志、跑测试、连服务调试或改代码的实操型子代理用普通命名走预设模型，不得命名 reviewer；实现任务开工前的勘察 / 摸底子代理同样用普通命名走预设模型，不得命名 reviewer；')
   parts.push(`宿主对委派深度有硬上限（subagent 服务的 maxDepth），派不出就是它太小，回报 Lead 调整而不是自己硬撑；只有 read、grep、glob 可自己用来校验产物，自己只做拆分、合并与校验；${waitAdvice(caps)}，收到结果立即处理。`)
   return parts.join('')
 }
@@ -802,7 +983,7 @@ const leadClause = (caps) => (caps === undefined || caps.probed !== true
   ? '本会话已开启 Agent-Team 强制委派提示；本会话的真实工具面尚未确认，是否具备委派能力以本轮系统提示的 Agent-Team 段为准。'
   : delegationTier(caps) === 'none'
     ? '但本会话未检测到委派工具，强制委派提示不生效：没有委派能力，直接执行任务即可，不要声称已派发成员（本会话真实工具面见系统提示的 Agent-Team 段）。'
-    : '你是 Lead：只做架构、拆解、调度、仲裁与最终验收；实现与测试（以及找问题 / 排查类工作）必须委派——排查类任务的所有成员角色都须设为审查员（如 name: "reviewer" / "reviewer-1"）以分配审查代码模型（本会话真实可用的委派工具见系统提示的 Agent-Team 段）。')
+    : '你是 Lead：只做架构、拆解、调度、仲裁与最终验收；实现与测试（以及找问题 / 排查类工作）必须委派——只有纯"瞪眼"分析型的排查子代理（只读代码推理，不跑命令、不复现、不改文件）才命名为 reviewer（如 name: "reviewer" / "reviewer-1"）以分配审查代码模型；要动手的实操型排查用普通命名走预设成员 / 子代理模型，实现任务开工前的勘察 / 摸底同样走预设模型；决策口径：任务本身是调研/排查/对比/评估类必须派发 subagents，非调研类任务若你少量定向自查能显著帮助更好编排，可按系统提示【先判断】步骤先做最小范围调研再派发（本会话真实可用的委派工具见系统提示的 Agent-Team 段）。')
 
 const ENABLED_REMINDER = (caps) => `【强制委派提醒】用户通过 /using-agent-team 开启本会话的 Agent-Team 强制委派（持续到 /using-agent-team off）。${leadClause(caps)}`
 const ENABLED_TASK_REMINDER = (task, caps) => `【强制委派提醒】用户通过 /using-agent-team 开启本会话的 Agent-Team 强制委派，并下达任务（本会话持续有效，/using-agent-team off 关闭）：\n${task}\n${leadClause(caps)}`
@@ -847,10 +1028,22 @@ function deliver(agent, method, message, warn) {
   }
 }
 
+/** Lead 门禁重提醒周期：本段（每条真人消息之后）首次命中受门禁工具立即提醒，之后每累计 3 次受门禁调用再提醒一次（1、4、7…）。 */
+const GATE_REMIND_EVERY = 3
+
+/**
+ * self_work_intent：Lead 编排型自查声明工具（注册与 execute 见 apply 内）。
+ * 语义：非调研任务且少量定向自查有助更好编排 subagents；调研类任务不得调用。
+ * 调用本身进编排豁免集合：不触发 Lead / 成员提醒，也不被当成「亲自下场」。
+ * rc.1 的 tools.register 没有 when 谓词，工具全局可见（已知取舍），成员调用由 execute 拒绝。
+ */
+const SELF_WORK_TOOL = 'self_work_intent'
+
 /**
  * 编排动作：只放行「派发 / 调度 / 看板 / 提问」这类不直接干活的工具，Lead 与成员调用都不提醒。
  * 只列 rc.2 真实存在的名字（rc.1 的成员生命周期工具在 rc.2 已不存在，不再列）。
  * team_task_* 的可用性由探测结果决定（见 isOrchestrationTool），不在静态集合里无条件放行。
+ * self_work_intent 也在集合里：编排型自查声明（调研类任务不得调用）本身不触发提醒，也不被当成「亲自下场」。
  */
 const ORCHESTRATION_TOOLS = new Set([
   'subagent',
@@ -863,6 +1056,7 @@ const ORCHESTRATION_TOOLS = new Set([
   'todo_write',
   'ask_user_question',
   'skill',
+  SELF_WORK_TOOL,
 ])
 
 /** 只读校验工具（设计 §3.1「有条件豁免」）：本轮已派发成员后，Lead 用它们校验产物不再提醒。 */
@@ -952,22 +1146,28 @@ const leadGateToolCategory = (tool) => {
  * Lead 亲自下场时的提醒正文：三态（未派发 / 已派发 / 无委派能力）加插话变体（N > 1），
  * 都只提探测到的真实工具名。
  * 第三种（探测不到任何委派工具）直说没有委派能力、直接执行——不教不存在的工具，也不静默。
- * 各分支都按「段」（每条真人消息之后）计数：派发前最多 1 条 + 派发后 1 条，用户插话后重新计数。
+ * 各分支都带本段受门禁调用计数（本段第 N 次）与重提醒口径（首次命中立即提醒，之后每累计
+ * GATE_REMIND_EVERY 次受门禁调用再提醒一次）；optOutReady 时追加 self_work_intent 声明提示，
+ * 否则文案不出现该工具名。
  */
-const leadGateReminder = (caps, tool, dispatched, humanMessages = 0) => {
+const leadGateReminder = (caps, tool, dispatched, humanMessages = 0, count = 1, optOutReady = false) => {
   const category = leadGateToolCategory(tool)
+  const cadence = `首次命中立即提醒，之后每累计 ${GATE_REMIND_EVERY} 次受门禁调用会再提醒一次`
+  const optOutHint = optOutReady
+    ? `若任务本身不是调研/排查/对比/评估类、且你少量定向调研能显著帮助更好编排 subagents，按系统提示【先判断】步骤判断后可调用 ${SELF_WORK_TOOL}（写明 reason）关闭本段提醒（下一条真人消息后自动恢复）；调研类任务必须派发 subagents，不得调用 ${SELF_WORK_TOOL}。`
+    : ''
   // 插话变体（本轮中途又有一条真人新指令，N > 1）：提醒必须点明「重新判断新指令」，
   // 不能复用「本轮还没有派发成员」这类按轮生效的旧表述——插话时那句话可能已不成立。
   if (humanMessages > 1) {
-    return `[team-gate] 提醒：用户在本轮中途又插话了一条新指令，请先判断这条新指令是否需要重新派发成员——需要就立即派发；若只是补充信息则用 read / grep / glob 校验。当前${category}「${tool}」仍会照常执行。本次调用已放行；插话后重新计数（本段派发前最多提醒一次、派发后另有同样一次，新的 turn 开始后会再提醒一次）。`
+    return `[team-gate] 提醒：用户在本轮中途又插话了一条新指令，请先判断这条新指令是否需要重新派发成员——需要就立即派发；若只是补充信息则用 read / grep / glob 校验。当前${category}「${tool}」仍会照常执行，本段第 ${count} 次受门禁调用（插话后重新计数）。本次调用已放行；${cadence}，插话后或新的 turn 开始后会再提醒一次。${optOutHint}`
   }
   if (delegationTier(caps) === 'none') {
-    return `[team-gate] 提醒：本会话没有探测到委派工具（subagent / subagent_fork 都不可用），无法派发成员，${category}「${tool}」由你直接执行。本次调用已放行；每段（每条真人消息之后）最多提醒两次（派发前一次 + 派发后一次，当前阶段通常只有一次），用户插话后或新的 turn 开始后会再提醒一次。若宿主本应提供委派能力，请检查 subagent 服务与派发深度上限（maxDepth）。`
+    return `[team-gate] 提醒：本会话没有探测到委派工具（subagent / subagent_fork 都不可用），无法派发成员，${category}「${tool}」由你直接执行，本段第 ${count} 次受门禁调用。本次调用已放行；${cadence}，用户插话后或新的 turn 开始后会再提醒一次。若宿主本应提供委派能力，请检查 subagent 服务与派发深度上限（maxDepth）。${optOutHint}`
   }
   if (dispatched) {
-    return `[team-gate] 提醒：本轮已派发成员，但你仍在亲自执行${category}「${tool}」——派发不等于放手：实现、排查与执行必须由成员完成（排查类任务全员设为 reviewer），Lead 只做拆分、派发、合并与校验。本次调用已放行；每段（每条真人消息之后）派发后最多提醒一次（派发前另有同样一次），用户插话后或新的 turn 开始后会再提醒一次。`
+    return `[team-gate] 提醒：本轮已派发成员，但你仍在亲自执行${category}「${tool}」，本段第 ${count} 次受门禁调用——派发不等于放手：实现、排查与执行必须由成员完成（只有纯"瞪眼"分析型排查子代理命名为 reviewer 走审查代码模型；要跑命令、复现、抓日志、跑测试、改代码的实操型排查与开工前勘察 / 摸底走预设成员 / 子代理模型），Lead 只做拆分、派发、合并与校验。本次调用已放行；${cadence}，用户插话后或新的 turn 开始后会再提醒一次。${optOutHint}`
   }
-  return `[team-gate] 提醒：本轮还没有派发成员，${category}「${tool}」仍会照常执行。正确做法：${planningHint(caps)}，${dispatchHint(caps)}；Lead 只做拆分、派发、合并与校验。本次调用已放行；每段（每条真人消息之后）派发前最多提醒一次（派发后另有同样一次），用户插话后或新的 turn 开始后会再提醒一次。`
+  return `[team-gate] 提醒：本轮还没有派发成员，${category}「${tool}」仍会照常执行，本段第 ${count} 次受门禁调用。正确做法：${planningHint(caps)}，${dispatchHint(caps)}；Lead 只做拆分、派发、合并与校验。本次调用已放行；${cadence}，用户插话后或新的 turn 开始后会再提醒一次。${optOutHint}`
 }
 
 /** wait_agent 空转提醒：点名当前真实存在的处理入口（看板 / 任务板）。 */
@@ -1570,6 +1770,18 @@ export function apply(ctx, config = {}) {
   const modeFor = () => resolveConfig(liveConfig(ctx, config), configWarn).mode
 
   /**
+   * Lead 门禁持续重提醒状态（设计稿 §1 / §2）：全部内存态，宿主重启 / 插件重载即清零，不落盘。
+   * - gateCounts：session → Map<countKey, 命中次数>；countKey = `${phase}:${turnStart}:${humanMessageCount}`；
+   *   pre-dispatch / post-dispatch 独立计数，新 turn 或真人插话（turnStart / 条数变化）→ key 变化自然从 1 重新计数；
+ * - selfWorkSegments：session → { segmentKey, reason, at }，本段编排型自查声明（调研类任务不得调用）；
+   *   segmentKey = `${turnStart}:${humanMessageCount}`，下一条真人消息或新 turn 后 segmentKey 不再匹配 → 自动恢复提醒；
+   * - optOutToolReady：self_work_intent 是否注册成功；false 时提醒与 nudge 文案不出现该工具名。
+   */
+  const gateCounts = new WeakMap()
+  const selfWorkSegments = new WeakMap()
+  let optOutToolReady = false
+
+  /**
    * 工具面探测（R1）：按 rc.2 的 tools 服务派生「本步真实可用工具集」，注入文案与门禁都从它派生，
    * 不再静态断言工具存在。源码依据：
    * - `definitions(scope, toolSet)` 见 packages/core/tools/src/index.ts:305；`get(name, scope, toolSet)`
@@ -1817,16 +2029,16 @@ export function apply(ctx, config = {}) {
       }
       // Lead 门禁（R3）：监控面 = 「除编排动作以外的全部工具」——不再维护 17 个硬编码工具名，
       // mcp__* / office_* / present 等未枚举工具同样命中（isOrchestrationTool 之外一律按下场处理）。
-      // 规则（设计 §3.1 / §3.2）：
-      // - 实现 / 执行 / 外部取证 / 未知工具：每段（每条真人消息之后）派发前最多触发一次 [team-gate]；
+      // 持续重提醒（设计 §1）：按段（每条真人消息之后）、按阶段计数：
+      // - 实现 / 执行 / 外部取证 / 未知工具：首次命中受门禁工具立即触发一条 [team-gate]，之后每累计
+      //   GATE_REMIND_EVERY 次受门禁调用再提醒一次（1、4、7…）；
       // - read / grep / glob：仅在本轮已派发成员后视为「校验产物」豁免，未派发时照样提醒；
       // - 已派发成员**不构成整轮豁免**：旧实现「本轮出现过 DISPATCH_TOOLS 就整轮静默」让 Lead 派一次
       //   subagent 换整轮自由（S1），这条已删除；
       // - 提醒始终是 notice（remindOnce → agent.inject + notice 形态），不 deny、不阻断。
-      // 去重令牌 = 最后一个 turn/start 的下标 + 阶段（派发前 / 派发后）+ 本轮真人消息条数 N：
-      // 同一 turn 内、同一条真人消息之后（同一「段」）派发前最多提醒一次、派发后最多提醒一次
-      // （两阶段互不吞噬，每段上限 2 条），用户插话后 N 变化 → 该段重新计数；
-      // 跨轮（turnStart 变化）令牌变化后重新提醒一次。
+      // 计数键 = 阶段（派发前 / 派发后）+ 最后一个 turn/start 的下标 + 本轮真人消息条数 N：
+      // pre 与 post 计数互不混合；turnStart 变化或插话后 N 变化 → 键变化，自然从 1 重新计数。
+      // 本段已用 self_work_intent 作编排型自查声明（非调研任务且少量定向自查有助更好编排 subagents；调研类任务不得调用）→ 不计数、不提醒，直接放行。
       // 拿不到判定依据（无 session / 事件读不到 / 找不到 turn/start / 读取抛错）一律 fail-open：
       // 不提醒、放行工具调用，只 warn 一次，避免把宿主卡死或刷屏。
       if (membership?.role !== 'teammate' && !isOrchestrationTool(tool, caps)) {
@@ -1873,13 +2085,26 @@ export function apply(ctx, config = {}) {
         const dispatched = dispatchSource.some((event) => event?.type === 'tool/call' && DISPATCH_TOOLS.has(event?.data?.name))
         // 校验豁免：本轮（或插话后）已派发 → read / grep / glob 不再提醒。
         if (VALIDATION_TOOLS.has(tool) && dispatched) return next()
-        // 非校验类工具不享受豁免：派发后仍亲自执行同样是违规，提醒走 post-dispatch 阶段。
-        // 去重令牌 = 轮次 + 阶段（派发前 / 派发后）+ 本轮真人消息条数 N：同一 turn 内、同一条真人消息
-        // 之后（同一「段」），派发前最多 1 条、派发后最多 1 条（两阶段互不吞噬，每段上限 2 条）；
-        // 用户插话（新的 source.kind === 'user' 消息追加）后 N 变化 → 新键 → 该段重新计数，
-        // 同时 dispatched 已按插话重置（判定口径见上），插话后的未派发段可再收到派发前提醒；
-        // 跨轮（turnStart 变化）令牌变化亦重新提醒一次。
-        remindOnce(agent, `lead-evidence:${turnStart}:${dispatched ? 'post-dispatch' : 'pre-dispatch'}:${humanMessageCount}`, leadGateReminder(caps, tool, dispatched, humanMessageCount))
+        // 非校验类工具不享受豁免：派发后仍亲自执行同样是违规，计数走 post-dispatch 阶段。
+        // 段键 = turnStart + 本轮真人消息条数 N；派发前 / 派发后独立计数（两阶段互不混合）。
+        // 本段已声明编排型自查（self_work_intent 且 segmentKey 匹配）→ 不计数、不提醒，直接放行；
+        // segmentKey 不匹配（下一条真人消息 / 新 turn）时声明自然失效，恢复计数与提醒。
+        const segmentKey = `${turnStart}:${humanMessageCount}`
+        const closed = selfWorkSegments.get(session)
+        if (closed !== undefined && closed !== null && closed.segmentKey === segmentKey) return next()
+        const phase = dispatched ? 'post-dispatch' : 'pre-dispatch'
+        let counts = gateCounts.get(session)
+        if (counts === undefined) {
+          counts = new Map()
+          gateCounts.set(session, counts)
+        }
+        const countKey = `${phase}:${segmentKey}`
+        const count = (counts.get(countKey) ?? 0) + 1
+        counts.set(countKey, count)
+        // 只在首次命中与其后每第 GATE_REMIND_EVERY 次命中（1、4、7…）投递提醒；其它命中只放行、不叠加提醒。
+        if (count !== 1 && (count - 1) % GATE_REMIND_EVERY !== 0) return next()
+        // 提醒键带 count：同一 key 不会吞掉不同计数点的重提醒。
+        remindOnce(agent, `lead-evidence:${countKey}:${count}`, leadGateReminder(caps, tool, dispatched, humanMessageCount, count, optOutToolReady))
         return next()
       }
       return next()
@@ -1939,7 +2164,7 @@ export function apply(ctx, config = {}) {
     warnedOverrideRead = true
     overrideWarn(`${detail}，本次模型覆盖留痕跳过（注入照常执行）。`)
   }
-  const KIND_LABEL = { member: '成员', subagent: '子代理', reviewer: '审查代码' }
+  const KIND_LABEL = { member: '成员', subagent: '子代理', reviewer: '审查代码', engineRestart: '引擎重启' }
   const kindLabel = (kind) => KIND_LABEL[kind] ?? String(kind)
 
   const observeRouteOverride = (agent, gateSession, kind, workspaceKey, route, scopedHit) => {
@@ -2024,15 +2249,21 @@ export function apply(ctx, config = {}) {
                 : parentMembership?.role === 'lead'
               // 工作区覆盖：workspaceKey 优先取工作区 path，未注册目录用 cwd 本身；拿不到则回退全局。
               const workspaceKey = workspaceKeyFor(ctx, gateSession)
-              // reviewer 是第三类路由，只在激活本身被识别为审查代码时参与判定，且优先级链是
-              // 工作区 reviewer > 全局 reviewer > 该激活本来的 member / subagent 路由。
-              // reviewer 未配置（resolveRoute 返回 undefined）时 kind 与 route 都与改动前完全一致。
+              // engineRestart / reviewer 是可选路由：只在激活本身被识别为对应任务（引擎重启 / 审查代码）时
+              // 参与判定，优先级链是 工作区 engineRestart > 全局 engineRestart > 工作区 reviewer > 全局 reviewer
+              // > 该激活本来的 member / subagent 路由。任一可选路由未配置（resolveRoute 返回 undefined）时，
+              // kind 与 route 都与未引入该路由前完全一致（零回归）。
               const baseKind = isMember ? 'member' : 'subagent'
-              const reviewerRoute = isReviewerActivation(spec, request)
+              const engineRestartRoute = isEngineRestartActivation(spec, request)
+                ? resolveRoute(live, workspaceKey, 'engineRestart')
+                : undefined
+              const reviewerRoute = engineRestartRoute === undefined && isReviewerActivation(spec, request)
                 ? resolveRoute(live, workspaceKey, 'reviewer')
                 : undefined
-              const kind = reviewerRoute !== undefined ? 'reviewer' : baseKind
-              const route = reviewerRoute ?? resolveRoute(live, workspaceKey, baseKind)
+              const kind = engineRestartRoute !== undefined
+                ? 'engineRestart'
+                : reviewerRoute !== undefined ? 'reviewer' : baseKind
+              const route = engineRestartRoute ?? reviewerRoute ?? resolveRoute(live, workspaceKey, baseKind)
               const agentOptions = {
                 ...(request.agentOptions ?? {}),
                 provider: route.provider,
@@ -2074,6 +2305,78 @@ export function apply(ctx, config = {}) {
   }
   installTeamMemberRoute(ctx.get('subagents'))
 
+  /**
+   * self_work_intent：Lead 显式声明「本段做编排型自查（按系统提示【先判断】步骤逐项判断后，
+   * 少量定向调研再派发）」，关闭本段 [team-gate] 提醒；工具调用落在会话事件流里可审计，下一条真人消息或新 turn 自动恢复提醒。
+   * 降级链（设计 §2）：tools 服务或 register 缺失 → 静默降级——产品理由：正常宿主 inject 已声明 tools，
+   * tools 缺失时能力探测路径（capabilitiesFor → noteToolProbeFallback）本身已 warn-once 可观测；register 缺失
+   * 仅出现在降级 / 精简夹具，register 抛错仍 warn 一次（见下方 catch），此处再 warn 只是重复同一事实。
+   * optOutToolReady 保持 false → 提醒与 nudge 文案不出现该工具名。
+   * execute 永不抛错：全部异常收敛为 ok:false 文案（不空 catch 吞错不给用户信息）。
+   */
+  const toolsSvc = typeof ctx.get === 'function' ? ctx.get('tools') : undefined
+  if (toolsSvc && typeof toolsSvc.register === 'function') {
+    try {
+      toolsSvc.register({
+        name: SELF_WORK_TOOL,
+        description: 'Lead 专用：声明本段的编排型自查并关闭本段 [team-gate] 委派提醒（下一条真人消息或新一轮自动恢复）。仅当任务本身不是调研/排查/对比/评估/资料检索类，且 Lead 先做少量定向调研能显著帮助更好地拆分与编排 subagents 时才调用；调用前必须按系统提示【先判断】的步骤逐项判断（有步骤、有条理地思考后再做判断）。reason 写明：① 任务类型（确认不是调研类）；② 缺少哪些编排必需信息；③ Lead 自查范围（只做编排所需，不顺手完成实现）；④ 自查后如何拆分与派发 subagents。任务本身是调研/排查/对比/评估时必须派发 subagents，不得调用本工具；忘记委派时不要调用。成员调用无效。',
+        parameters: {
+          type: 'object',
+          properties: {
+            reason: { type: 'string', minLength: 1, description: '编排型自查声明（会记录在会话里供用户查看），按顺序写明：① 任务类型（确认不是调研/排查/对比/评估类）；② 为拆分与编排 subagents 缺少哪些编排必需信息（模块边界 / 现有实现 / 写范围 / 依赖）；③ 你的自查范围（只做编排必需的最小调研，不顺手完成实现）；④ 自查后如何拆分与派发 subagents。' },
+          },
+          required: ['reason'],
+          additionalProperties: false,
+        },
+        output: {
+          schema: { type: 'object', properties: { ok: { type: 'boolean' }, message: { type: 'string' } }, required: ['ok', 'message'], additionalProperties: false },
+          render(_args, value) {
+            return [{ type: 'text', text: String(value?.message ?? '') }]
+          },
+        },
+        execute(args, exec) {
+          try {
+            const reason = typeof args?.reason === 'string' ? args.reason.trim() : ''
+            if (reason === '') {
+              return { ok: false, message: 'self_work_intent 需要非空的 reason：请按【先判断】步骤写明任务类型、缺少的编排信息、自查范围与自查后如何拆分派发 subagents。' }
+            }
+            const agent = exec?.agent
+            const session = agent?.session
+            if (session === undefined || session === null) {
+              return { ok: false, message: 'self_work_intent 无法定位当前会话（exec.agent.session 缺失），本次未关闭提醒。' }
+            }
+            const depth = session.header?.delegationDepth ?? 0
+            if (Number(depth) >= 1 || resolveMembership(ctx, agent)?.role === 'teammate') {
+              return { ok: false, message: 'self_work_intent 仅 Lead 可用：成员直接执行分到的任务，不需要关闭 Lead 委派提醒。' }
+            }
+            let gateEnabled
+            try {
+              gateEnabled = enabledIn(session)
+            } catch (error) {
+              return { ok: false, message: `self_work_intent 读取会话事件失败，本次未关闭提醒：${error instanceof Error ? error.message : String(error)}` }
+            }
+            if (!gateEnabled) {
+              return { ok: false, message: '当前会话未开启 Agent-Team 强制委派提示，无需关闭提醒。' }
+            }
+            const events = readEvents(session)
+            const anchor = turnAnchorFromEvents(events)
+            if (!anchor) {
+              return { ok: false, message: 'self_work_intent 无法定位当前段（会话事件里找不到 turn/start），本次未关闭提醒。' }
+            }
+            const segmentKey = `${anchor.turnStart}:${anchor.humanMessageCount}`
+            selfWorkSegments.set(session, { segmentKey, reason, at: Date.now() })
+            return { ok: true, message: '已记录本段编排型自查声明并关闭 [team-gate] 提醒；下一条真人消息或新一轮开始后自动恢复。' }
+          } catch (error) {
+            return { ok: false, message: `self_work_intent 执行失败，本次未关闭提醒：${error instanceof Error ? error.message : String(error)}` }
+          }
+        },
+      })
+      optOutToolReady = true
+    } catch (error) {
+      ctx.logger?.warn?.(`[force-subagent] ${SELF_WORK_TOOL} 注册失败，本段提醒关闭通道不可用（提醒与 nudge 文案不再提该工具名）：${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
   const systemPrompt = ctx.get('systemPrompt')
   const commands = ctx.get('commands')
   if (!systemPrompt || !commands) {
@@ -2098,7 +2401,7 @@ export function apply(ctx, config = {}) {
             const rootSession = membership.root.session
             return promptText(commandState(rootSession), memberNudge(caps, mode))
           }
-          const nudge = leadNudge(caps)
+          const nudge = leadNudge(caps, optOutToolReady)
           return promptText(commandState(session), mode === 'flat' ? nudge + flatLeadAppendix(caps) : nudge)
         } catch (error) {
           ctx.logger?.warn?.(`[force-subagent] 读取会话事件失败，本次不注入 Agent-Team 提示：${error instanceof Error ? error.message : String(error)}`)

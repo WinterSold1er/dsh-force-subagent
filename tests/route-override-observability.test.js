@@ -627,3 +627,128 @@ test('R23 两级 reviewer 都没配时留痕 kind 仍是成员：不得因为激
   assert.ok(String(warns[0]).includes('成员'), `R23：kind 必须是「成员」，实际「${warns[0]}」`)
   assert.ok(!String(warns[0]).includes('审查代码'), `R23：不得出现「审查代码」，实际「${warns[0]}」`)
 })
+
+test('R24 route 带 reasoningEffort 且 provider+model 与会话模型一致（无论投影档位是否相同）：零 warn 零 notice，reasoningEffort 仍注入', async () => {
+  // 1) Nested：投影 reasoningEffort='low' vs 路由 reasoningEffort='high'（同模型不同档位）
+  {
+    const host = createHost({ projection: () => modelView(SESSION_ROUTE, { reasoningEffort: 'low' }) })
+    apply(host.ctx, workspaceConfig({
+      member: { ...SESSION_ROUTE, reasoningEffort: 'high' },
+      subagent: { ...SESSION_ROUTE, reasoningEffort: 'low' },
+    }))
+    const agent = parentAgent(host, leadSession([runEvent('on'), memberEvent('child-1')]))
+
+    await host.subagents.startActivation(childSpec(agent, { childId: 'child-1' }))
+    const seenMember = forwarded(host)
+    assert.deepEqual(
+      seenMember?.agentOptions,
+      { provider: SESSION_ROUTE.provider, model: SESSION_ROUTE.model, reasoningEffort: 'high' },
+      'R24：同模型不同档位仍必须把配置的 reasoningEffort 注入顶层 agentOptions',
+    )
+    assert.deepEqual(
+      seenMember?.request?.agentOptions,
+      { provider: SESSION_ROUTE.provider, model: SESSION_ROUTE.model, reasoningEffort: 'high' },
+      'R24：Nested request.agentOptions 也必须注入 reasoningEffort',
+    )
+
+    // 同模型同档位（subagent: 'low' === projection: 'low'）
+    await host.subagents.startActivation(childSpec(agent, { childId: 'child-other' }))
+    assert.deepEqual(
+      forwarded(host)?.request?.agentOptions,
+      { provider: SESSION_ROUTE.provider, model: SESSION_ROUTE.model, reasoningEffort: 'low' },
+      'R24：同模型同档位同样必须注入配置的 reasoningEffort',
+    )
+    assert.deepEqual(host.warnings, [], `R24：同模型不得因 reasoningEffort 差异误报 warn，实际：${JSON.stringify(host.warnings)}`)
+    assert.equal(host.notices.length, 0, `R24：同模型不得投递 notice，实际 ${host.notices.length} 条`)
+  }
+
+  // 2) Flat：投影无 reasoningEffort vs 路由 reasoningEffort='medium'
+  {
+    const host = createHost({ projection: () => modelView(SESSION_ROUTE) })
+    apply(host.ctx, workspaceConfig({
+      member: { ...SESSION_ROUTE, reasoningEffort: 'medium' },
+      subagent: { ...SESSION_ROUTE, reasoningEffort: 'medium' },
+    }))
+    const agent = parentAgent(host, leadSession([runEvent('on')]))
+
+    await host.subagents.startActivation(flatSpec(agent))
+    assert.deepEqual(
+      forwarded(host)?.agentOptions,
+      { provider: SESSION_ROUTE.provider, model: SESSION_ROUTE.model, reasoningEffort: 'medium' },
+      'R24（Flat）：同模型时 reasoningEffort 必须正常注入顶层 agentOptions',
+    )
+    assert.deepEqual(host.warnings, [], `R24（Flat）：不得 warn，实际：${JSON.stringify(host.warnings)}`)
+    assert.equal(host.notices.length, 0, `R24（Flat）：不得投递 notice，实际 ${host.notices.length} 条`)
+  }
+})
+
+test('R25 route 带 reasoningEffort 且 provider+model 与会话模型不同：恰好一次 warn（含四要素）+ 一条 MODEL_OVERRIDE notice，且 reasoningEffort 正确注入', async () => {
+  // 1) Nested：连续两次激活同一覆盖路由，去重仍为 1 次 warn + 1 条 notice
+  {
+    const host = createHost({ projection: () => modelView(SESSION_ROUTE, { reasoningEffort: 'low' }) })
+    apply(host.ctx, workspaceConfig({
+      member: { ...MEMBER_ROUTE, reasoningEffort: 'high' },
+      subagent: { ...SUBAGENT_ROUTE, reasoningEffort: 'low' },
+    }))
+    const agent = parentAgent(host, leadSession([runEvent('on'), memberEvent('child-1')]))
+
+    await host.subagents.startActivation(childSpec(agent, { childId: 'child-1' }))
+    await host.subagents.startActivation(childSpec(agent, { childId: 'child-1' }))
+
+    const seen = forwarded(host)
+    assert.deepEqual(
+      seen?.agentOptions,
+      { provider: MEMBER_ROUTE.provider, model: MEMBER_ROUTE.model, reasoningEffort: 'high' },
+      'R25：不同模型覆盖时顶层 agentOptions 必须注入配置的 reasoningEffort',
+    )
+    assert.deepEqual(
+      seen?.request?.agentOptions,
+      { provider: MEMBER_ROUTE.provider, model: MEMBER_ROUTE.model, reasoningEffort: 'high' },
+      'R25：Nested request.agentOptions 必须注入配置的 reasoningEffort',
+    )
+
+    const warns = overrideWarnings(host)
+    assert.equal(warns.length, 1, `R25：同一组合必须恰好 warn 一次，实际 ${warns.length} 次：${JSON.stringify(warns)}`)
+    const warnText = String(warns[0])
+    assert.match(warnText, /^\[force-subagent\] /, `R25：warn 必须带插件前缀，实际「${warnText}」`)
+    assert.ok(warnText.includes(SESSION_ID), `R25：warn 必须含 session id，实际「${warnText}」`)
+    assert.ok(warnText.includes(`${SESSION_ROUTE.provider}/${SESSION_ROUTE.model}`), `R25：warn 必须含会话当前模型，实际「${warnText}」`)
+    assert.ok(warnText.includes(`${MEMBER_ROUTE.provider}/${MEMBER_ROUTE.model}`), `R25：warn 必须含注入模型，实际「${warnText}」`)
+    assert.ok(warnText.includes(WORKSPACE_KEY), `R25：warn 必须含 workspace key，实际「${warnText}」`)
+    assert.deepEqual(host.warnings, warns, `R25：不得产生其它 warn，实际：${JSON.stringify(host.warnings)}`)
+
+    assert.equal(host.notices.length, 1, `R25：notice 必须恰好一条，实际 ${host.notices.length} 条`)
+    const noticeText = String(host.notices[0]?.content?.[0]?.text ?? '')
+    assert.match(noticeText, /^\[team-gate\] MODEL_OVERRIDE:/, `R25：notice 必须以 [team-gate] MODEL_OVERRIDE: 开头，实际「${noticeText}」`)
+    assert.ok(noticeText.includes(`${MEMBER_ROUTE.provider}/${MEMBER_ROUTE.model}`), `R25：notice 必须含注入模型，实际「${noticeText}」`)
+    assert.ok(noticeText.includes(`${SESSION_ROUTE.provider}/${SESSION_ROUTE.model}`), `R25：notice 必须含会话模型，实际「${noticeText}」`)
+  }
+
+  // 2) Flat：subagent 路由带 reasoningEffort='xhigh' 且模型不同
+  {
+    const host = createHost({ projection: () => modelView(SESSION_ROUTE, { reasoningEffort: 'high' }) })
+    apply(host.ctx, workspaceConfig({
+      subagent: { ...SUBAGENT_ROUTE, reasoningEffort: 'xhigh' },
+    }))
+    const agent = parentAgent(host, leadSession([runEvent('on')]))
+
+    await host.subagents.startActivation(flatSpec(agent))
+
+    const seen = forwarded(host)
+    assert.deepEqual(
+      seen?.agentOptions,
+      { provider: SUBAGENT_ROUTE.provider, model: SUBAGENT_ROUTE.model, reasoningEffort: 'xhigh' },
+      'R25（Flat）：顶层 agentOptions 必须注入配置的 reasoningEffort',
+    )
+    const warns = overrideWarnings(host)
+    assert.equal(warns.length, 1, `R25（Flat）：必须恰好 warn 一次，实际 ${warns.length} 次`)
+    const warnText = String(warns[0])
+    assert.ok(warnText.includes(SESSION_ID))
+    assert.ok(warnText.includes(`${SESSION_ROUTE.provider}/${SESSION_ROUTE.model}`))
+    assert.ok(warnText.includes(`${SUBAGENT_ROUTE.provider}/${SUBAGENT_ROUTE.model}`))
+    assert.ok(warnText.includes(WORKSPACE_KEY))
+    assert.deepEqual(host.warnings, warns)
+    assert.equal(host.notices.length, 1, `R25（Flat）：notice 必须恰好一条，实际 ${host.notices.length} 条`)
+    assert.match(String(host.notices[0]?.content?.[0]?.text ?? ''), /^\[team-gate\] MODEL_OVERRIDE:/)
+  }
+})

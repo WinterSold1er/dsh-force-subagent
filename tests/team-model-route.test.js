@@ -680,3 +680,363 @@ test('RF5) reviewer 配置存在也不能抢走实现类激活：name 非实现�
   )
   assert.deepEqual(host.warnings, [], `不得 warn，实际：${JSON.stringify(host.warnings)}`)
 })
+
+test('RF6) 排查 / 审计类激活：name 命中 reviewer 家族、或无 name 但 label 命中排查词组 → 注入配置的 reviewer 路由', async () => {
+  const host = createHost()
+  apply(host.ctx, { reviewer: { ...REVIEWER_GLOBAL }, workspaces: { [WORKSPACE_KEY]: { member: { ...MEMBER_ROUTE }, subagent: { ...SUBAGENT_ROUTE } } } })
+  const lead = leadAgent(cwdSession([runEvent('on')]))
+
+  // subagent 形态（parent 是 teammate → 基础路由为 subagent）：name 命中 reviewer 家族 → reviewer 路由。
+  await host.subagents.startActivation(childSpec(teammateAgent(lead), { name: 'reviewer-1', label: 'impl' }))
+  assert.deepEqual(
+    forwarded(host).agentOptions,
+    { provider: REVIEWER_GLOBAL.provider, model: REVIEWER_GLOBAL.model },
+    'subagent name=reviewer-1：应注入配置的 reviewer 路由',
+  )
+
+  await host.subagents.startActivation(childSpec(teammateAgent(lead), { name: 'audit-reviewer', label: 'impl' }))
+  assert.deepEqual(
+    forwarded(host).agentOptions,
+    { provider: REVIEWER_GLOBAL.provider, model: REVIEWER_GLOBAL.model },
+    'subagent name=audit-reviewer：应注入配置的 reviewer 路由',
+  )
+
+  // 无 name（workflow / 未命名激活）：label 命中排查词组 → reviewer 路由（基础路由不受影响）。
+  await host.subagents.startActivation(childSpec(teammateAgent(lead), { label: '问题排查：登录超时' }))
+  assert.deepEqual(
+    forwarded(host).agentOptions,
+    { provider: REVIEWER_GLOBAL.provider, model: REVIEWER_GLOBAL.model },
+    '无 name + label 命中排查词组：应注入配置的 reviewer 路由',
+  )
+
+  // 反例：label 是「先查后改」复合修复意图 → 回退到该激活的基础路由（subagent），不抢走实现任务。
+  await host.subagents.startActivation(childSpec(teammateAgent(lead), { label: '排查并修复登录 bug' }))
+  assert.deepEqual(
+    forwarded(host).agentOptions,
+    { provider: SUBAGENT_ROUTE.provider, model: SUBAGENT_ROUTE.model },
+    'label 是「排查并修复」复合意图：必须回退 subagent 路由，不得被误判为排查任务',
+  )
+
+  // 反例同样成立于成员形态（parent 是 Lead → 基础路由为 member）。
+  await host.subagents.startActivation(childSpec(lead, { label: '排查并修复登录 bug' }))
+  assert.deepEqual(
+    forwarded(host).agentOptions,
+    { provider: MEMBER_ROUTE.provider, model: MEMBER_ROUTE.model },
+    '成员形态 label 是「排查并修复」复合意图：必须回退 member 路由',
+  )
+  assert.deepEqual(host.warnings, [], `正常 reviewer 注入与回退不得 warn，实际：${JSON.stringify(host.warnings)}`)
+})
+
+test('RF7) 勘察 / 摸底类激活（B 类）：label 命中勘察词表 → 回退 member / subagent 路由，而不是 reviewer', async () => {
+  const host = createHost()
+  apply(host.ctx, { reviewer: { ...REVIEWER_GLOBAL }, workspaces: { [WORKSPACE_KEY]: { member: { ...MEMBER_ROUTE }, subagent: { ...SUBAGENT_ROUTE } } } })
+  const lead = leadAgent(cwdSession([runEvent('on')]))
+
+  // subagent 形态（parent 是 teammate → 基础路由为 subagent）：勘察 / 摸底类 label 必须回退 subagent 路由。
+  await host.subagents.startActivation(childSpec(teammateAgent(lead), { label: '勘察代码结构' }))
+  assert.deepEqual(
+    forwarded(host).agentOptions,
+    { provider: SUBAGENT_ROUTE.provider, model: SUBAGENT_ROUTE.model },
+    'subagent label 是「勘察代码结构」：必须回退 subagent 路由，不得被误判为排查任务',
+  )
+
+  await host.subagents.startActivation(childSpec(teammateAgent(lead), { label: 'investigate the codebase structure' }))
+  assert.deepEqual(
+    forwarded(host).agentOptions,
+    { provider: SUBAGENT_ROUTE.provider, model: SUBAGENT_ROUTE.model },
+    'subagent label 是「investigate the codebase structure」：必须回退 subagent 路由',
+  )
+
+  // 对照：label 命中排查词组的同形态激活仍注入 reviewer 路由（勘察回退不得误伤 A 类）。
+  await host.subagents.startActivation(childSpec(teammateAgent(lead), { label: '问题排查：登录超时' }))
+  assert.deepEqual(
+    forwarded(host).agentOptions,
+    { provider: REVIEWER_GLOBAL.provider, model: REVIEWER_GLOBAL.model },
+    'subagent label 命中排查词组：应注入配置的 reviewer 路由',
+  )
+
+  // 成员形态（parent 是 Lead → 基础路由为 member）：勘察 / 摸底类 label 必须回退 member 路由。
+  await host.subagents.startActivation(childSpec(lead, { label: '勘察代码结构' }))
+  assert.deepEqual(
+    forwarded(host).agentOptions,
+    { provider: MEMBER_ROUTE.provider, model: MEMBER_ROUTE.model },
+    '成员形态 label 是「勘察代码结构」：必须回退 member 路由',
+  )
+  assert.deepEqual(host.warnings, [], `勘察回退与 reviewer 注入不得 warn，实际：${JSON.stringify(host.warnings)}`)
+})
+
+test('RF8) 实操型激活（复现 / 跑测试…）：label 命中实操动词 → 回退 member / subagent 路由，纯分析对照仍注入 reviewer', async () => {
+  const host = createHost()
+  apply(host.ctx, { reviewer: { ...REVIEWER_GLOBAL }, workspaces: { [WORKSPACE_KEY]: { member: { ...MEMBER_ROUTE }, subagent: { ...SUBAGENT_ROUTE } } } })
+  const lead = leadAgent(cwdSession([runEvent('on')]))
+
+  // subagent 形态（parent 是 teammate → 基础路由为 subagent）：实操型 label 必须回退 subagent 路由（此前这些误命中 reviewer）。
+  await host.subagents.startActivation(childSpec(teammateAgent(lead), { label: '问题排查: 复现登录超时' }))
+  assert.deepEqual(
+    forwarded(host).agentOptions,
+    { provider: SUBAGENT_ROUTE.provider, model: SUBAGENT_ROUTE.model },
+    'subagent label 是「问题排查: 复现登录超时」：实操型（复现）必须回退 subagent 路由，不得被判为审查任务',
+  )
+
+  await host.subagents.startActivation(childSpec(teammateAgent(lead), { label: '诊断超时：跑测试定位' }))
+  assert.deepEqual(
+    forwarded(host).agentOptions,
+    { provider: SUBAGENT_ROUTE.provider, model: SUBAGENT_ROUTE.model },
+    'subagent label 是「诊断超时：跑测试定位」：实操型（跑测试）必须回退 subagent 路由',
+  )
+
+  // 对照：纯「瞪眼」分析型 label 同形态仍注入 reviewer 路由（实操回退不得误伤纯分析）。
+  await host.subagents.startActivation(childSpec(teammateAgent(lead), { label: '代码审计: 路由层' }))
+  assert.deepEqual(
+    forwarded(host).agentOptions,
+    { provider: REVIEWER_GLOBAL.provider, model: REVIEWER_GLOBAL.model },
+    'subagent label 是「代码审计: 路由层」：纯分析型应注入配置的 reviewer 路由',
+  )
+
+  // 成员形态（parent 是 Lead → 基础路由为 member）：实操型 label 必须回退 member 路由。
+  await host.subagents.startActivation(childSpec(lead, { label: '复现登录超时' }))
+  assert.deepEqual(
+    forwarded(host).agentOptions,
+    { provider: MEMBER_ROUTE.provider, model: MEMBER_ROUTE.model },
+    '成员形态 label 是「复现登录超时」：实操型（复现）必须回退 member 路由',
+  )
+  assert.deepEqual(host.warnings, [], `实操回退与 reviewer 注入不得 warn，实际：${JSON.stringify(host.warnings)}`)
+})
+
+// ── reasoningEffort（推理档位）按路由注入、清除、防泄漏与门控透传 ─────────────
+
+test('RE1) Flat 模式配置 reasoningEffort：member / subagent / reviewer 各自注入对应档位，覆盖调用方原值且不污染入参', async () => {
+  const host = createHost()
+  apply(host.ctx, {
+    member: { ...MEMBER_ROUTE, reasoningEffort: 'high' },
+    subagent: { ...SUBAGENT_ROUTE, reasoningEffort: 'low' },
+    reviewer: { ...REVIEWER_GLOBAL, reasoningEffort: 'xhigh' },
+  })
+  const lead = leadAgent(onSession())
+
+  const reqMember = { provider: 'openai', model: 'gpt-x', reasoningEffort: 'minimal', maxTokens: 100 }
+  const origMember = childSpec(lead, { agentOptions: reqMember })
+  await host.subagents.startActivation(origMember)
+  const seenMember = forwarded(host)
+  assert.deepEqual(
+    seenMember.agentOptions,
+    { provider: MEMBER_ROUTE.provider, model: MEMBER_ROUTE.model, reasoningEffort: 'high', maxTokens: 100 },
+    'Flat member 必须写入路由配置的 reasoningEffort 并覆盖调用方原值',
+  )
+  assert.equal('request' in seenMember, false, 'Flat 模式不得构造 request 包装键')
+  assert.notEqual(seenMember.agentOptions, reqMember, '不得就地修改调用方的 agentOptions 对象')
+  assert.deepEqual(origMember.agentOptions, { provider: 'openai', model: 'gpt-x', reasoningEffort: 'minimal', maxTokens: 100 })
+
+  const reqSub = { reasoningEffort: 'high', temperature: 0.3 }
+  const origSub = childSpec(teammateAgent(lead), { agentOptions: reqSub })
+  await host.subagents.startActivation(origSub)
+  const seenSub = forwarded(host)
+  assert.deepEqual(
+    seenSub.agentOptions,
+    { provider: SUBAGENT_ROUTE.provider, model: SUBAGENT_ROUTE.model, reasoningEffort: 'low', temperature: 0.3 },
+    'Flat subagent 必须写入独立配置的 reasoningEffort',
+  )
+  assert.notEqual(seenSub.agentOptions, reqSub)
+  assert.deepEqual(origSub.agentOptions, { reasoningEffort: 'high', temperature: 0.3 })
+
+  const reqRev = { reasoningEffort: 'low' }
+  const origRev = childSpec(lead, { name: 'reviewer', label: 'review impl', agentOptions: reqRev })
+  await host.subagents.startActivation(origRev)
+  const seenRev = forwarded(host)
+  assert.deepEqual(
+    seenRev.agentOptions,
+    { provider: REVIEWER_GLOBAL.provider, model: REVIEWER_GLOBAL.model, reasoningEffort: 'xhigh' },
+    'Flat reviewer 必须写入 reviewer 路由配置的 reasoningEffort',
+  )
+  assert.notEqual(seenRev.agentOptions, reqRev)
+  assert.deepEqual(origRev.agentOptions, { reasoningEffort: 'low' })
+  assert.deepEqual(host.warnings, [], `正常注入 reasoningEffort 不得 warn，实际：${JSON.stringify(host.warnings)}`)
+})
+
+test('RE2) Nested 模式工作区路由配置 reasoningEffort：顶层与 request.agentOptions 同步写入，不污染原 spec / request', async () => {
+  const host = createHost()
+  apply(host.ctx, {
+    workspaces: {
+      [WORKSPACE_KEY]: {
+        member: { ...MEMBER_ROUTE, reasoningEffort: 'medium' },
+        subagent: { ...SUBAGENT_ROUTE, reasoningEffort: 'low' },
+        reviewer: { ...REVIEWER_SCOPED, reasoningEffort: 'high' },
+      },
+    },
+  })
+  const lead = leadAgent(cwdSession([runEvent('on')]))
+
+  const cases = [
+    {
+      title: 'member',
+      parent: lead,
+      extra: {},
+      expected: { provider: MEMBER_ROUTE.provider, model: MEMBER_ROUTE.model, reasoningEffort: 'medium', maxTokens: 7 },
+    },
+    {
+      title: 'subagent',
+      parent: teammateAgent(lead),
+      extra: {},
+      expected: { provider: SUBAGENT_ROUTE.provider, model: SUBAGENT_ROUTE.model, reasoningEffort: 'low', maxTokens: 7 },
+    },
+    {
+      title: 'reviewer',
+      parent: lead,
+      extra: { name: 'code-reviewer', label: 'review impl' },
+      expected: { provider: REVIEWER_SCOPED.provider, model: REVIEWER_SCOPED.model, reasoningEffort: 'high', maxTokens: 7 },
+    },
+  ]
+
+  for (const item of cases) {
+    const requested = { provider: 'openai', model: 'gpt-x', reasoningEffort: 'max', maxTokens: 7 }
+    const original = legacySpec(item.parent, { ...item.extra, agentOptions: requested })
+    await host.subagents.startActivation(original)
+
+    const seen = forwarded(host)
+    assert.notEqual(seen, original, `Nested ${item.title}：必须以新 spec 转发`)
+    assert.notEqual(seen.request, original.request, `Nested ${item.title}：不得就地修改 request`)
+    assert.notEqual(seen.request.agentOptions, requested, `Nested ${item.title}：不得就地修改 request.agentOptions`)
+    assert.deepEqual(seen.agentOptions, item.expected, `Nested ${item.title}：顶层 agentOptions 必须写入配置的 reasoningEffort`)
+    assert.deepEqual(seen.request.agentOptions, item.expected, `Nested ${item.title}：request.agentOptions 必须同步写入配置的 reasoningEffort`)
+    assert.deepEqual(original.request.agentOptions, { provider: 'openai', model: 'gpt-x', reasoningEffort: 'max', maxTokens: 7 }, `Nested ${item.title}：原 request.agentOptions 不得被污染`)
+    assert.equal(original.agentOptions, undefined, `Nested ${item.title}：原 spec 不得被写入顶层 agentOptions`)
+  }
+  assert.deepEqual(host.warnings, [], `Nested 注入 reasoningEffort 不得 warn，实际：${JSON.stringify(host.warnings)}`)
+})
+
+test('RE3) 路由未配置 reasoningEffort 或为空串/纯空白时：Flat 与 Nested 均删除调用方传入的 reasoningEffort，且不改写原入参', async () => {
+  for (const effortValue of [undefined, '', '   ']) {
+    const host = createHost()
+    const memberCfg = effortValue === undefined
+      ? { ...MEMBER_ROUTE }
+      : { ...MEMBER_ROUTE, reasoningEffort: effortValue }
+    apply(host.ctx, { member: memberCfg })
+    const lead = leadAgent(onSession())
+
+    const flatReq = { provider: 'openai', model: 'gpt-x', reasoningEffort: 'high', maxTokens: 42 }
+    const flatOrig = childSpec(lead, { agentOptions: flatReq })
+    await host.subagents.startActivation(flatOrig)
+    const flatSeen = forwarded(host)
+    assert.deepEqual(flatSeen.agentOptions, { provider: MEMBER_ROUTE.provider, model: MEMBER_ROUTE.model, maxTokens: 42 })
+    assert.equal('reasoningEffort' in flatSeen.agentOptions, false, `Flat（effort=${JSON.stringify(effortValue)}）不得残留 reasoningEffort`)
+    assert.equal(flatOrig.agentOptions.reasoningEffort, 'high', 'Flat 原入参 reasoningEffort 不得被修改')
+
+    const nestedReq = { provider: 'openai', model: 'gpt-x', reasoningEffort: 'high', maxTokens: 42 }
+    const nestedOrig = legacySpec(lead, { agentOptions: nestedReq })
+    await host.subagents.startActivation(nestedOrig)
+    const nestedSeen = forwarded(host)
+    assert.deepEqual(nestedSeen.agentOptions, { provider: MEMBER_ROUTE.provider, model: MEMBER_ROUTE.model, maxTokens: 42 })
+    assert.deepEqual(nestedSeen.request.agentOptions, { provider: MEMBER_ROUTE.provider, model: MEMBER_ROUTE.model, maxTokens: 42 })
+    assert.equal('reasoningEffort' in nestedSeen.agentOptions, false, `Nested 顶层（effort=${JSON.stringify(effortValue)}）不得残留 reasoningEffort`)
+    assert.equal('reasoningEffort' in nestedSeen.request.agentOptions, false, `Nested request（effort=${JSON.stringify(effortValue)}）不得残留 reasoningEffort`)
+    assert.equal(nestedOrig.request.agentOptions.reasoningEffort, 'high', 'Nested 原入参 reasoningEffort 不得被修改')
+    assert.deepEqual(host.warnings, [], '清空 reasoningEffort 不得 warn')
+  }
+})
+
+test('RE4) 防泄漏：全局路由带 reasoningEffort=high，工作区切换模型且 reasoningEffort=""/未配时，注入工作区模型且不含 reasoningEffort', async () => {
+  const host = createHost()
+  apply(host.ctx, {
+    member: { provider: 'global-p', model: 'global-m', reasoningEffort: 'high' },
+    subagent: { provider: 'global-sub-p', model: 'global-sub-m', reasoningEffort: 'high' },
+    reviewer: { ...REVIEWER_GLOBAL, reasoningEffort: 'high' },
+    workspaces: {
+      [WORKSPACE_KEY]: {
+        member: { ...MEMBER_ROUTE, reasoningEffort: '' },
+        subagent: { ...SUBAGENT_ROUTE },
+        reviewer: { ...REVIEWER_SCOPED, reasoningEffort: '' },
+      },
+    },
+  })
+  const lead = leadAgent(cwdSession([runEvent('on')]))
+
+  // Flat: member / subagent / reviewer
+  const flatMemberOrig = childSpec(lead, { agentOptions: { reasoningEffort: 'medium' } })
+  await host.subagents.startActivation(flatMemberOrig)
+  assert.deepEqual(forwarded(host).agentOptions, MEMBER_ROUTE)
+  assert.equal('reasoningEffort' in forwarded(host).agentOptions, false, '工作区 member 切模型且 effort="" 时不得泄漏全局 reasoningEffort')
+  assert.equal(flatMemberOrig.agentOptions.reasoningEffort, 'medium')
+
+  await host.subagents.startActivation(childSpec(teammateAgent(lead), { agentOptions: { reasoningEffort: 'medium' } }))
+  assert.deepEqual(forwarded(host).agentOptions, SUBAGENT_ROUTE)
+  assert.equal('reasoningEffort' in forwarded(host).agentOptions, false, '工作区 subagent 切模型且未配 effort 时不得泄漏全局 reasoningEffort')
+
+  await host.subagents.startActivation(childSpec(lead, { name: 'reviewer', label: 'review impl', agentOptions: { reasoningEffort: 'low' } }))
+  assert.deepEqual(forwarded(host).agentOptions, REVIEWER_SCOPED)
+  assert.equal('reasoningEffort' in forwarded(host).agentOptions, false, '工作区 reviewer 切模型且 effort="" 时不得泄漏全局 reviewer reasoningEffort')
+
+  // Nested: member / reviewer
+  const nestedMemberOrig = legacySpec(lead, { agentOptions: { reasoningEffort: 'medium', maxTokens: 9 } })
+  await host.subagents.startActivation(nestedMemberOrig)
+  const nestedSeen = forwarded(host)
+  assert.deepEqual(nestedSeen.agentOptions, { ...MEMBER_ROUTE, maxTokens: 9 })
+  assert.deepEqual(nestedSeen.request.agentOptions, { ...MEMBER_ROUTE, maxTokens: 9 })
+  assert.equal('reasoningEffort' in nestedSeen.agentOptions, false)
+  assert.equal('reasoningEffort' in nestedSeen.request.agentOptions, false)
+  assert.equal(nestedMemberOrig.request.agentOptions.reasoningEffort, 'medium')
+  assert.deepEqual(host.warnings, [], `防泄漏场景不得 warn，实际：${JSON.stringify(host.warnings)}`)
+})
+
+test('RE5) 门控透传：配置了 reasoningEffort 时，enabled=false / 未启用门禁 / provider 无能力均原样透传 spec 并保留原 reasoningEffort', async () => {
+  // 1) enabled: false（Flat + Nested）
+  {
+    const host = createHost()
+    apply(host.ctx, { enabled: false, member: { ...MEMBER_ROUTE, reasoningEffort: 'high' } })
+    const lead = leadAgent(onSession())
+
+    const flatReq = { provider: 'p', model: 'm', reasoningEffort: 'low', maxTokens: 1 }
+    const flatOrig = childSpec(lead, { agentOptions: flatReq })
+    await host.subagents.startActivation(flatOrig)
+    assert.equal(forwarded(host), flatOrig, 'enabled=false（Flat）必须原 spec 转发')
+    assert.equal(forwarded(host).agentOptions, flatReq)
+    assert.equal(forwarded(host).agentOptions.reasoningEffort, 'low', 'enabled=false 不得覆盖或删除调用方 reasoningEffort')
+
+    const nestedReq = { provider: 'p', model: 'm', reasoningEffort: 'low', maxTokens: 1 }
+    const nestedOrig = legacySpec(lead, { agentOptions: nestedReq })
+    await host.subagents.startActivation(nestedOrig)
+    assert.equal(forwarded(host), nestedOrig, 'enabled=false（Nested）必须原 spec 转发')
+    assert.equal(forwarded(host).request.agentOptions, nestedReq)
+    assert.equal(forwarded(host).request.agentOptions.reasoningEffort, 'low')
+    assert.deepEqual(host.warnings, [])
+  }
+
+  // 2) 未启用 /using-agent-team（无事件 & off，Flat + Nested）
+  for (const session of [leadSession([]), leadSession([runEvent('off')])]) {
+    const host = createHost()
+    apply(host.ctx, { member: { ...MEMBER_ROUTE, reasoningEffort: 'high' } })
+    const lead = leadAgent(session)
+
+    const flatReq = { provider: 'p', model: 'm', reasoningEffort: 'minimal' }
+    const flatOrig = childSpec(lead, { agentOptions: flatReq })
+    await host.subagents.startActivation(flatOrig)
+    assert.equal(forwarded(host), flatOrig, '门禁未启用（Flat）必须原 spec 转发')
+    assert.equal(forwarded(host).agentOptions.reasoningEffort, 'minimal')
+
+    const nestedReq = { provider: 'p', model: 'm', reasoningEffort: 'minimal' }
+    const nestedOrig = legacySpec(lead, { agentOptions: nestedReq })
+    await host.subagents.startActivation(nestedOrig)
+    assert.equal(forwarded(host), nestedOrig, '门禁未启用（Nested）必须原 spec 转发')
+    assert.equal(forwarded(host).request.agentOptions.reasoningEffort, 'minimal')
+    assert.deepEqual(host.warnings, [])
+  }
+
+  // 3) provider.capabilities?.agentOptions !== true（acp / bare / 未注册，Flat + Nested）
+  for (const providerName of ['acp', 'bare', 'not-registered']) {
+    const host = createHost()
+    apply(host.ctx, { member: { ...MEMBER_ROUTE, reasoningEffort: 'high' } })
+    const lead = leadAgent(onSession())
+
+    const flatReq = { provider: 'p', model: 'm', reasoningEffort: 'medium' }
+    const flatOrig = childSpec(lead, { provider: providerName, agentOptions: flatReq })
+    await host.subagents.startActivation(flatOrig)
+    assert.equal(forwarded(host), flatOrig, `provider=${providerName}（Flat）必须原 spec 转发`)
+    assert.equal(forwarded(host).agentOptions.reasoningEffort, 'medium')
+
+    const nestedReq = { provider: 'p', model: 'm', reasoningEffort: 'medium' }
+    const nestedOrig = legacySpec(lead, { provider: providerName, agentOptions: nestedReq })
+    await host.subagents.startActivation(nestedOrig)
+    assert.equal(forwarded(host), nestedOrig, `provider=${providerName}（Nested）必须原 spec 转发`)
+    assert.equal(forwarded(host).request.agentOptions.reasoningEffort, 'medium')
+    assert.deepEqual(host.warnings, [])
+  }
+})

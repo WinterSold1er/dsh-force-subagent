@@ -13,8 +13,9 @@
  * turn/start 之后）命中非编排工具 → 工具照常放行（next 恰好一次）+ 一条 [team-gate] 提醒；
  * 「本轮已派发」不再构成整轮静默：已派发后实现 / 执行 / 取证类仍提醒（文案换成「派发不等于放手」分支），
  * 只有 read / grep / glob 在已派发后按校验豁免；header.delegationDepth>=1 的子代理仍不被自家门禁提醒误伤。
- * 提醒按轮次去重：同一轮只提醒一次，新的 turn/start 到来后重新提醒一次；完整的按轮次证明见
- * tests/lead-gate-per-turn-reminder.test.js。
+ * 提醒按段（每条真人消息之后）× 阶段独立计数：第 1 次命中立即提醒，之后每累计 3 次（1、4、7…）
+ * 再提醒一次；用户插话或新的 turn/start 后从第 1 次重新计数。完整的计数证明见
+ * tests/lead-gate-per-turn-reminder.test.js 与 tests/lead-gate-recurring-reminder.test.js。
  * 能力按本步工具面探测：夹具显式提供 tools.definitions(scope, toolSet) 并让 exec 带 toolSet，统一探测成 team 档，
  * 避免走「探测失败 → standard 安全默认」的告警路径。
  * 运行：node --test tests/
@@ -70,11 +71,15 @@ const TOOL_SET = { id: 'test-tool-set' }
 function createHost({ agentTeams } = {}) {
   const onCalls = []
   const warnings = []
+  const registeredTools = []
   const services = {
     systemPrompt: { section: () => {} },
     commands: { register: () => {} },
     agentTeams,
-    tools: { definitions: () => TEAM_TOOL_NAMES.map((name) => ({ name })) },
+    tools: {
+      definitions: () => TEAM_TOOL_NAMES.map((name) => ({ name })),
+      register: (tool) => { registeredTools.push(tool) },
+    },
   }
   const ctx = {
     logger: { warn: (message) => warnings.push(message) },
@@ -92,7 +97,7 @@ function createHost({ agentTeams } = {}) {
       onCalls.push(args)
     },
   }
-  return { ctx, onCalls, warnings }
+  return { ctx, onCalls, warnings, registeredTools }
 }
 
 /** Lead 会话（真实形状暴露 snapshotEvents + Agent 的 inject notice 通道）。 */
@@ -217,7 +222,7 @@ test(`B1 新增旁路工具逐个放行 + 一次提醒：Lead 本轮未派发时
   }
 })
 
-test('B2 同一轮连续三次旁路：三次全部放行，但只提醒一次（去重按轮次令牌，不作用于放行）', async () => {
+test('B2 同段连续三次旁路命中：三次全部放行，第 1 次提醒、第 2、3 次静默（未达每累计 3 次的再提醒点；计数不作用于放行）', async () => {
   const host = leadHost()
   apply(host.ctx)
   const agent = leadAgent(LEAD_TURN)
@@ -226,11 +231,12 @@ test('B2 同一轮连续三次旁路：三次全部放行，但只提醒一次�
     assert.deepEqual(decisions[0], { kind: 'allow', via: 'next' }, `B2 / ${tool}：必须放行且返回值来自 next()，不得 deny，实际：${JSON.stringify(decisions[0])}`)
     assert.equal(nextCalls, 1, `B2 / ${tool}：next 必须恰好 1 次，实际 ${nextCalls} 次`)
   }
-  assert.equal(agent.notices.length, 1, `B2：同一轮只允许一条提醒，实际 ${agent.notices.length} 条`)
+  assert.equal(agent.notices.length, 1, `B2：同段第 2、3 次命中必须静默（只允许第 1 次那条提醒），实际 ${agent.notices.length} 条`)
   assert.match(String(agent.notices[0]?.content?.[0]?.text ?? ''), /「pwsh」/, 'B2：提醒必须点名先命中的工具')
+  assert.match(String(agent.notices[0]?.content?.[0]?.text ?? ''), /本段第 1 次受门禁调用/, `B2：提醒必须点明本段受门禁调用计数，实际「${agent.notices[0]?.content?.[0]?.text ?? ''}」`)
 })
 
-test('B3 上一轮的 team_task_create 不算本轮证据：本轮首次旁路仍然提醒，同轮第二次只放行', async () => {
+test('B3 上一轮的 team_task_create 不算本轮证据：本轮首次旁路仍然提醒，同段第二次（未达再提醒点）只放行', async () => {
   const host = leadHost()
   apply(host.ctx)
   const agent = leadAgent([runEvent('on'), turnStart(1), toolCall('team_task_create'), turnStart(2)])
@@ -238,7 +244,7 @@ test('B3 上一轮的 team_task_create 不算本轮证据：本轮首次旁路�
   const { nextCalls, decisions } = await gateOutcome(host, execOf('read_image', agent))
   assert.deepEqual(decisions[0], { kind: 'allow', via: 'next' }, `B3 第二次：必须放行，不得 deny，实际：${JSON.stringify(decisions[0])}`)
   assert.equal(nextCalls, 1, `B3 第二次：next 必须恰好 1 次，实际 ${nextCalls} 次`)
-  assert.equal(agent.notices.length, 1, `B3：同一轮不得重复提醒，实际 ${agent.notices.length} 条`)
+  assert.equal(agent.notices.length, 1, `B3：同段第 2 次命中不得提醒，实际 ${agent.notices.length} 条`)
 })
 
 test('B4 本轮已 subagent：取证旁路仍放行但不再整轮静默（同一轮只提醒一次，文案为「派发不等于放手」）', async (t) => {
@@ -332,7 +338,7 @@ test(`B10 执行旁路逐个放行 + 一次提醒：Lead 本轮未派发时 ${EX
 })
 
 test('B11 执行旁路与实现类共用同一判据：同一轮内先 run_code 后 write / bash 全部放行（不存在「换一个通道就能躲开判据」），且各类在新一轮各自点名归类', async (t) => {
-  await t.test('同一轮内换通道：三次都放行，只提醒一次', async () => {
+  await t.test('同段内换通道三次（未达再提醒点）：三次都放行，只提醒一次', async () => {
     const host = leadHost()
     apply(host.ctx)
     const agent = leadAgent(LEAD_TURN)
@@ -341,7 +347,7 @@ test('B11 执行旁路与实现类共用同一判据：同一轮内先 run_code 
       assert.deepEqual(decisions[0], { kind: 'allow', via: 'next' }, `B11 同一轮 / ${tool}：必须放行，不得 deny，实际：${JSON.stringify(decisions[0])}`)
       assert.equal(nextCalls, 1, `B11 同一轮 / ${tool}：next 必须恰好 1 次，实际 ${nextCalls} 次`)
     }
-    assert.equal(agent.notices.length, 1, `B11 同一轮：换通道不得带来第二条提醒，实际 ${agent.notices.length} 条`)
+    assert.equal(agent.notices.length, 1, `B11 同一轮：换通道不得带来第二条提醒（同段第 2、3 次静默），实际 ${agent.notices.length} 条`)
     assert.match(String(agent.notices[0]?.content?.[0]?.text ?? ''), /执行工具「run_code」/, `B11 同一轮：先命中的执行工具必须被点名，实际「${agent.notices[0]?.content?.[0]?.text ?? ''}」`)
   })
   for (const [tool, category] of [['run_code', '执行工具'], ['write', '实现工具'], ['bash', '取证工具']]) {

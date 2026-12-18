@@ -7,7 +7,7 @@ import assert from 'node:assert/strict'
 
 import * as plugin from '../index.js'
 
-const { apply, resolveConfig, isReviewerActivation, memberIds, DEFAULT_CONFIG, DEFAULT_ROUTE } = plugin
+const { apply, resolveConfig, normalizeRoute, Config, isReviewerActivation, memberIds, DEFAULT_CONFIG, DEFAULT_ROUTE } = plugin
 
 const COMMAND_NAME = 'using-agent-team'
 
@@ -674,4 +674,593 @@ test('R16 isReviewerActivation：裸 review 的宾语不许任意 —— 只有�
   for (const label of ['code review', 'code-review the diff', 'code reviewer needed', '代码审查', '评审代码']) {
     assert.equal(verdict({ label }), true, `label=${JSON.stringify(label)} 属于 code review / 中文审查词组族，收紧后仍必须判 true`)
   }
+})
+
+// ── isReviewerActivation：排查 / 审计 / 找问题 label 的判据边界 ───────────────
+// 三段判定里「无 name、无 agentPreset 命中」的最后一道 label 闸，只认「这条任务本身就是
+// 一场排查 / 找问题 / 只读审计」的 label（REVIEWER_INVESTIGATION_LABEL_RE，index.js）。
+// 本组服从同一口径：开发排查工具 / 复合修复实现意图 / 显式非审查名字一律 false，
+// 而单纯「问题排查：…」「代码审计: …」「investigate / audit / troubleshoot …」类 label 必须 true。
+
+test('R17 isReviewerActivation：排查 / 审计 / 找问题类 label（无 name、无 agentPreset 命中）必须判 true', () => {
+  const positive = [
+    '问题排查：登录超时', '故障排查 - 内存泄漏', '代码审计: 路由层', '找问题：并发竞态',
+    '根因分析: 启动失败', 'investigate root cause of crash', 'audit the codebase', 'audit the codebase for vulnerabilities',
+    'troubleshoot error in router', 'please code audit: auth', 'security audit - api',
+    // 只读约束正例：只读排查 / 审计并显式禁止修改，仍须判 true（确保不被误判为开发/修复类）。
+    '问题排查：按钮无响应', '问题排查：只读取证，不修改代码', '问题排查：仅排查不修复',
+    '代码审计：禁止修改业务代码', 'investigate crash without fixing', 'audit codebase (read-only, do not fix)',
+  ]
+  for (const label of positive) {
+    assert.equal(verdict({ label }), true, `label=${JSON.stringify(label)} 是排查 / 审计类任务：必须判 true（否则实现类任务会被漏进 member / subagent 路由）`)
+  }
+  // 无命中 agentPreset（如 coder）不得翻案：同一 label 在 preset 不命中时仍须判 true。
+  for (const label of positive) {
+    assert.equal(verdict({ label, agentPreset: 'coder' }), true, `label=${JSON.stringify(label)} + preset=coder：preset 不命中，label 判定不得被弱信号推翻`)
+  }
+  // 对照组：agentPreset 命中 reviewer 家族时无论 label 是什么都判 true（name/preset 优先）。
+  for (const label of positive) {
+    assert.equal(verdict({ label, agentPreset: 'reviewer' }), true, `label=${JSON.stringify(label)} + preset=reviewer：preset 命中必须判 true`)
+  }
+})
+
+test('R18 isReviewerActivation：排查 / 审计类 label 的反例必须判 false（复合修复 / 开发工具 / 面板）', () => {
+  // 复合「先查后改 / 修复实现」意图：label 里含「排查/定位/诊断/审计/调查并」或「并 修复/修改/…」即判 false。
+  const composite = [
+    '排查并修复登录 bug', '定位并修改路由问题', 'investigate and fix crash', 'diagnose and resolve timeout',
+  ]
+  for (const label of composite) {
+    assert.equal(verdict({ label }), false, `label=${JSON.stringify(label)} 是「先查后改」复合意图：必须判 false`)
+  }
+  // 开发排查工具 / 面板类 label：排查 / 审计词组后紧跟工具 / 面板 / 功能 / 能力 / 开发 等对象词。
+  const devTool = [
+    '问题排查功能开发', '排查工具开发', '代码审计面板修复', '修复排查面板崩溃',
+    '实现问题排查能力', 'implement audit log',
+  ]
+  for (const label of devTool) {
+    assert.equal(verdict({ label }), false, `label=${JSON.stringify(label)} 是开发排查工具 / 面板类任务（排查对象词紧随词组）：必须判 false`)
+  }
+  // 中文冒号复合「先查后改 / 开发」意图：词组后紧跟冒号 + 修复/开发动词（如「排查问题：修复接口返回空」）——必须判 false。
+  const colonComposite = [
+    '排查问题：修复接口返回空', '问题排查：修复接口返回空', '代码审计：修复 SQL 注入', '问题排查：开发新功能', '代码审计：开发后台页面',
+  ]
+  for (const label of colonComposite) {
+    assert.equal(verdict({ label }), false, `label=${JSON.stringify(label)} 是中文冒号复合修复 / 开发意图：必须判 false`)
+  }
+  // 中文空白隔开开发对象：词组与「工具/面板/脚本/…」对象词之间用空白隔开（无分隔符）——必须判 false。
+  const zhWhitespaceDevObject = [
+    '排查问题 工具开发', '定位问题 面板', '找问题 脚本', '只读审计 面板',
+  ]
+  for (const label of zhWhitespaceDevObject) {
+    assert.equal(verdict({ label }), false, `label=${JSON.stringify(label)} 是中文空白隔开开发对象类任务：必须判 false`)
+  }
+  // 英文开发对象词：词组后紧跟 tool / feature / panel / page / script 等开发对象词（无分隔符）——必须判 false。
+  const enDevObject = [
+    'code audit tool', 'code audit feature', 'security audit panel', 'security audit page', 'root cause investigation script',
+  ]
+  for (const label of enDevObject) {
+    assert.equal(verdict({ label }), false, `label=${JSON.stringify(label)} 是英文开发对象词类任务：必须判 false`)
+  }
+  // 英文复合修复 / 实现意图：分隔符或连词后紧跟 fix / implement / …——必须判 false。
+  const enCompositeFix = [
+    'code audit: implement dashboard', 'investigate crash - fix null pointer', 'troubleshoot error & fix it',
+    'investigate the bug fix', 'investigate the issue to fix it',
+  ]
+  for (const label of enCompositeFix) {
+    assert.equal(verdict({ label }), false, `label=${JSON.stringify(label)} 是英文复合修复 / 实现意图：必须判 false`)
+  }
+  // 反例同样经 preset 不得翻案：非命中 preset + 反例标签仍须 false。
+  for (const label of [...composite, ...devTool, ...colonComposite, ...zhWhitespaceDevObject, ...enDevObject, ...enCompositeFix]) {
+    assert.equal(verdict({ label, agentPreset: 'coder' }), false, `label=${JSON.stringify(label)} + preset=coder：preset 不命中，反例标签仍须判 false`)
+  }
+})
+
+test('R19 isReviewerActivation：显式非 reviewer 名字优先判 false（即使 label 命中排查词组）', () => {
+  for (const name of ['investigator', 'coder']) {
+    for (const label of ['问题排查：登录超时', '代码审计', '排查故障 - 内存泄漏']) {
+      assert.equal(verdict({ name, label }), false, `name=${JSON.stringify(name)} + label=${JSON.stringify(label)}：名字是非审查名字，label 再像审查任务也不得改判（名字优先）`)
+    }
+  }
+  // 反向同样成立：reviewer 家族名字不因排查类实现类 label 动摇。
+  for (const name of ['reviewer', 'reviewer-1', 'audit-reviewer']) {
+    assert.equal(verdict({ name, label: '实现问题排查能力' }), true, `name=${JSON.stringify(name)}：reviewer 名字不得被实现类 label 推翻`)
+  }
+})
+
+test('R20 isReviewerActivation：勘察 / 摸底类 label（B 类）必须判 false（中文勘察动词族/结构对象、英文勘察动词族）', () => {
+  // B 类 = 实现任务开工前的前置勘察 / 摸底 / 理解：主旨不是找问题，必须回退 member / subagent 路由。
+  const zhRecon = [
+    '代码排查：先摸清结构', '只读审计 一下现有实现', '安全审计: 分析代码结构', '代码排查: 先看一下这个模块',
+    '只读审计: 看一下现有实现', '问题排查：先了解一下现状', '只读审计: 面板', '代码排查: 工具开发',
+    '代码审计: 功能开发', '勘察代码结构', '勘察现有实现', '摸底现有实现', '调研现有实现', '调研现有实现方案',
+    '梳理代码结构', '了解代码库', '熟悉代码库', '探查相关文件', '定位相关代码位置',
+  ]
+  for (const label of zhRecon) {
+    assert.equal(verdict({ label }), false, `label=${JSON.stringify(label)} 是勘察 / 摸底类 label：必须判 false`)
+  }
+  // 英文勘察/理解意图：explore/investigate/audit 加结构对象，或 to/for 后追加 understand/review/prepare。
+  const enRecon = [
+    'investigate the codebase structure', 'audit the codebase structure', 'investigate the code to prepare for refactor',
+    'audit the codebase structure and design', 'audit codebase to review it', 'investigate the codebase for the refactor',
+    'investigate the code to understand it', 'explore the codebase',
+  ]
+  for (const label of enRecon) {
+    assert.equal(verdict({ label }), false, `label=${JSON.stringify(label)} 是英文勘察 / 摸底类 label：必须判 false`)
+  }
+  // 勘察反例同样经 preset 不得翻案：非命中 preset + 勘察标签仍须 false（A 类正例不受影响，见 R17）。
+  for (const label of [...zhRecon, ...enRecon]) {
+    assert.equal(verdict({ label, agentPreset: 'coder' }), false, `label=${JSON.stringify(label)} + preset=coder：preset 不命中，勘察标签仍须判 false`)
+  }
+})
+
+// ── R21：按钮条件排除前瞻（index.js REVIEWER_INVESTIGATION_LABEL_RE 末尾「按钮 + 开发对象」条件前瞻）──
+// 「按钮」不静态不排除（避免误杀 A 类正例「问题排查：按钮无响应」），仅当排查/审计词组后紧跟「按钮 + 开发/实现类对象词」时
+// 才判 false；按钮作为排查对象、无开发词则必须判 true；agentPreset=coder 不得翻案。
+
+test('R21 isReviewerActivation：按钮条件排除——「按钮 + 开发/实现类对象词」必须判 false、「按钮作为排查对象」必须判 true', () => {
+  // false：排查/审计词组后紧跟按钮 + 工具/面板/页面/功能/能力/脚本/系统/平台/服务/插件/组件/开发/实现/修复/改造/重构。
+  const buttonDevObject = [
+    '代码审计: 按钮开发', '问题排查: 按钮修复', '安全审计: 按钮页面',
+    '问题排查: 按钮页面', '代码排查: 按钮功能开发', '只读审计 - 按钮组件实现',
+  ]
+  for (const label of buttonDevObject) {
+    assert.equal(verdict({ label }), false, `label=${JSON.stringify(label)} 是「按钮 + 开发/实现类对象词」类任务：必须判 false`)
+  }
+  // true：按钮作为排查对象，紧跟的词不是开发/实现类对象词（无分隔符/冒号/破折号后均不命中）——必须判 true。
+  const buttonAsTarget = [
+    '问题排查：按钮无响应', '问题排查: 按钮点击异常', '只读审计: 按钮无法提交', '代码审计: 按钮',
+  ]
+  for (const label of buttonAsTarget) {
+    assert.equal(verdict({ label }), true, `label=${JSON.stringify(label)} 是「按钮作为排查对象」类任务：必须判 true`)
+  }
+  // coder preset 不得翻案：非命中 preset 下，false/true 判定与无 preset 一致。
+  for (const label of buttonDevObject) {
+    assert.equal(verdict({ label, agentPreset: 'coder' }), false, `label=${JSON.stringify(label)} + preset=coder：preset 不命中，「按钮 + 开发对象」标签仍须判 false`)
+  }
+  for (const label of buttonAsTarget) {
+    assert.equal(verdict({ label, agentPreset: 'coder' }), true, `label=${JSON.stringify(label)} + preset=coder：preset 不命中，「按钮作为排查对象」标签仍须判 true`)
+  }
+})
+
+// ── R22：实操排他判据（index.js REVIEWER_HANDSON_LABEL_RE，isReviewerActivation label 分支最前）──
+// 用户判据：「进行实操的模型都是用默认的 subagent 模型，那种靠瞪眼把问题瞪出来的任务才使用审查模型。」
+// 纯「瞪眼」分析型（只读代码推理，不跑命令、不复现、不改文件）仍走 reviewer 路由；
+// 实操型（跑命令、复现、抓日志、跑测试、连服务调试、改代码）label 任意位置命中实操动词即判 false，
+// 回退默认 member / subagent 模型；name / agentPreset 分支不受实操排他影响。
+// 注：本组钉的是「动词 + 宾语」枚举字面量回归；枚举宾语表补不完开放集合（任意 runner / CLI 工具 /
+// 英文测试类型词），类别级覆盖已升级为 R26 的结构性判据矩阵（S1–S5），本组字面量继续保留防回归。
+
+test('R22 isReviewerActivation：实操型 label（复现 / 跑测试 / 抓日志 / 调试 / 压测 / 改代码…）一律判 false，preset=coder 不得翻案', () => {
+  // 实操中文：label 以审查 / 排查前缀开头也不改判——任意位置命中实操动词即 false（此前这些误命中 true）。
+  const handsOnZh = [
+    '问题排查: 复现登录超时', '问题排查：跑测试定位', '审查代码: 复现超时问题', '代码审查: 抓日志分析',
+    '故障排查：跑测试定位内存泄漏', '问题排查：调试按钮无响应', '根因分析：压测复现竞态',
+    '代码审计: 抓日志分析', '只读审计：跑一遍测试确认', '问题排查：改代码验证',
+  ]
+  for (const label of handsOnZh) {
+    assert.equal(verdict({ label }), false, `label=${JSON.stringify(label)} 是实操型任务（复现 / 跑测试 / 抓日志 / 调试 / 压测 / 改代码）：必须判 false，回退默认模型`)
+    assert.equal(verdict({ label, agentPreset: 'coder' }), false, `label=${JSON.stringify(label)} + preset=coder：preset 不命中，实操标签仍须判 false`)
+  }
+  // 实操英文：reproduce / run / collect logs / debug / profiling / attach / debugger 任意命中即 false。
+  const handsOnEn = [
+    'review the code to reproduce the bug', 'audit the code and run the failing tests',
+    'code audit: collect logs from production', 'diagnose timeout by running tests',
+    'investigate crash with profiling', 'troubleshoot error by reproducing and capturing logs',
+    'security audit: attach a debugger',
+  ]
+  for (const label of handsOnEn) {
+    assert.equal(verdict({ label }), false, `label=${JSON.stringify(label)} 是英文实操型任务：必须判 false，回退默认模型`)
+    assert.equal(verdict({ label, agentPreset: 'coder' }), false, `label=${JSON.stringify(label)} + preset=coder：preset 不命中，实操标签仍须判 false`)
+  }
+})
+
+test('R23 isReviewerActivation：实操排他不得误伤纯「瞪眼」分析型，且 name / agentPreset 优先不被破坏', () => {
+  // 纯分析不得误伤：无实操动词的只读推理 / 看 diff 仍须 true（「不修改代码」类只读约束不算实操）。
+  const pureAnalysis = [
+    '代码审计: 路由层', 'audit the codebase', 'audit the codebase for vulnerabilities',
+    'code review', 'review the diff', '审查代码', '对抗审查',
+    '问题排查：登录超时', 'investigate root cause of crash',
+    '问题排查：只读取证，不修改代码', 'audit codebase (read-only, do not fix)',
+  ]
+  for (const label of pureAnalysis) {
+    assert.equal(verdict({ label }), true, `label=${JSON.stringify(label)} 是纯「瞪眼」分析型任务：必须保持 true（不得被实操排他误伤）`)
+    assert.equal(verdict({ label, agentPreset: 'coder' }), true, `label=${JSON.stringify(label)} + preset=coder：纯分析标签仍须保持 true`)
+  }
+  // name / agentPreset 优先不得被实操排他破坏：name 命中 reviewer 家族判 true；name 非审查名字判 false；preset 不命中 + 实操 label 判 false。
+  assert.equal(verdict({ name: 'reviewer-1', label: '复现登录超时' }), true, 'name 命中 reviewer 家族：label 含实操动词也不得改判（name 优先）')
+  assert.equal(verdict({ name: 'debugger', label: '代码审计: 路由层' }), false, 'name 是非审查名字：label 命中审查词组也不得改判（name 优先）')
+  assert.equal(verdict({ label: '复现登录超时', agentPreset: 'coder' }), false, 'preset 不命中 + 实操 label：必须判 false')
+})
+
+// ── R24：实操排他判据精修钉死（index.js REVIEWER_HANDSON_LABEL_RE 精修 + REVIEWER_RECON_ZH_OBJECTS 删「模块」）──
+// 英文动词族全部改「动词 + 明确实操宾语」配对（debug 模块 / observer 模式 / run 循环 / trace 采样 这类代码标识符不得再误判为实操）；
+// 中文族加负向前视（复现(?![步骤])、调试(?![器])、断点(?![逻辑])、采样(?!逻辑)）并新增实操词
+// （运行测试 / 抓包 / 加日志 / 执行一下 / strace / perf / node *.js）；勘察对象词表删「模块」。
+// 本测试钉住精修两侧：纯审查提到代码标识符必须保持 true（本轮修复的回归），新增实操表达必须判 false。
+
+test('R24 isReviewerActivation：纯代码审查提到代码标识符必须判 true（动词+宾语配对 / 负向前视不误杀），新增实操表达必须判 false', () => {
+  // 第一组：纯代码审查 / 审计只是提到代码标识符（调试器、断点逻辑、observer 模式、run 循环、trace 采样、
+  // 重启后状态、复现步骤、reproduce 函数…）——它们是名词 / 模块名，不是实操动作，必须保持 true，
+  // 不得被实操排他误杀出 reviewer 路由（动词宾语配对 + 负向前视 + 删「模块」的回归）。
+  const identifierReview = [
+    '代码审查：调试器断点逻辑', '代码审计：日志采集模块', '代码审查：debug 模块的实现',
+    '代码审查：observer 模式的实现', '代码审计：trace 采样逻辑', '代码审查：run 循环的实现',
+    '代码审查：重启后状态恢复逻辑', '代码审计：复现步骤的测试覆盖', '代码审计：reproduce 函数的边界条件',
+    'code review: debugger implementation', 'code review: observer pattern usage',
+    'review the diff: restart handling', '代码审计: reproduce() 的实现',
+  ]
+  for (const label of identifierReview) {
+    assert.equal(verdict({ label }), true, `label=${JSON.stringify(label)} 是纯代码审查仅提到代码标识符（调试器 / 断点逻辑 / observer / run 循环 / trace 采样 / 复现步骤 / reproduce 函数…）：必须判 true，不得被实操排他误杀`)
+    assert.equal(verdict({ label, agentPreset: 'coder' }), true, `label=${JSON.stringify(label)} + preset=coder：纯分析标识符标签仍须保持 true`)
+  }
+  // 第二组：新增实操表达（运行测试 / strace / 抓包 / 加日志 / node *.js / 执行一下 / perf 采样）必须判 false。
+  const newHandsOn = [
+    '代码审计：运行测试定位', '审查代码: 用 strace 跟一下', 'audit the code: strace the process',
+    '代码审计：抓包分析', '问题排查：加日志再跑', '代码审计：node scripts/check.js',
+    '代码审计：执行一下脚本', '代码审计：用 perf 采样',
+  ]
+  for (const label of newHandsOn) {
+    assert.equal(verdict({ label }), false, `label=${JSON.stringify(label)} 是新增实操表达（运行测试 / strace / 抓包 / 加日志 / node *.js / 执行一下 / perf 采样）：必须判 false，回退默认模型`)
+    assert.equal(verdict({ label, agentPreset: 'coder' }), false, `label=${JSON.stringify(label)} + preset=coder：preset 不命中，实操标签仍须判 false`)
+  }
+})
+
+// ── R25：实操排他判据双向修复的类别级探针（REVIEWER_HANDSON_LABEL_RE 类别级修复 + REVIEWER_RECON_ZH_OBJECTS 删「设计」）──
+// R24 钉的是字面量回归；终检要求「733 绿不能证明 precision」，本轮补类别级探针：
+//   第一组：明显实操表达（跑各类测试 / 执行包管理器命令 / 连库 / perf stat / 部署复现 / 压测 / 抓包 / 加日志 / gdb 跟踪）
+//           必须判 false——按类别覆盖，不止 R24 枚举的字面量；
+//   第二组：纯代码审查只提到高频标识符成分（attach / instrument / 断点续传 / 采样率 / 部署 / 压测 / curl / hook /
+//           gdb / strace / 加日志 / 抓包）必须判 true——负向前视窗（模块|实现|设计|封装|钩子|hook|wrapper|helper|类|函数|方法|组件|配置|方案|率|续传|逻辑）不得误杀。
+// 备注：「代码审计：部署方案」「代码审计：压测方案」实测判 false——「方案」收录于 REVIEWER_RECON_ZH_OBJECTS，
+// 勘察前瞻（index.js:378）拒绝任何含「方案」的 label，而「代码审计」不在 REVIEWER_LABEL_RE 覆盖内，三条判据全落空。
+// 按「不得改期望迁就实现」规则，该两条不纳入本轮断言，交 Lead 裁决（修 index.js 后补钉，或确认维持排除）。
+// 注：本组钉的仍是枚举字面量（动词 + 宾语 / 工具专名 / 标识符成分）；其类别级覆盖已升级为 R26 的
+// 结构性判据矩阵（S1 动词 + ASCII 命令串、S2 CLI 工具名组、S3 英文测试词组、S4 中文动词 + 英文测试名、
+// S5 口语实操），本组字面量继续保留防回归。
+
+test('R25 isReviewerActivation：实操排他判据双向修复的类别级探针——明显实操必须判 false，纯审查提到标识符成分必须判 true', () => {
+  // 第一组：明显实操（跑各类测试 / 执行包管理器与脚本命令 / 连库调试 / perf stat / 部署到预发复现 / 压测 / 抓包 / 加日志 / gdb 跟踪）
+  // 按类别必须全部判 false，回退默认 member / subagent 路由。
+  const handsOnCategories = [
+    '代码审计：跑一下 e2e', '代码审计：跑单元测试', '代码审计：运行 e2e', '代码审计：运行集成测试',
+    '代码审计：执行 npm test', '代码审计：执行 pnpm test', '代码审计：执行 pytest',
+    '代码审计：连数据库查一下', '代码审计：连 redis 看一下', '代码审计：连上 mysql',
+    '代码审计：用 perf stat 看热点', '代码审计：跑一下冒烟测试', '问题排查：跑一遍集成用例',
+    '代码审计：执行 ./scripts/e2e.sh', '代码审计：部署到预发复现', '代码审计：压测一下服务',
+    '代码审计：抓包看请求流量', '问题排查：加日志再跑一遍', '代码审计：gdb 跟一下崩溃现场',
+  ]
+  for (const label of handsOnCategories) {
+    assert.equal(verdict({ label }), false, `label=${JSON.stringify(label)} 是明显实操任务（跑测试 / 执行命令 / 连库 / perf stat / 部署复现 / 压测 / 抓包 / 加日志 / gdb 跟踪）：必须判 false，回退默认模型`)
+    assert.equal(verdict({ label, agentPreset: 'coder' }), false, `label=${JSON.stringify(label)} + preset=coder：preset 不命中，实操标签仍须判 false`)
+  }
+  // 第二组：纯代码审查只提到高频标识符成分（attach / instrument / 断点续传 / 采样率 / 部署 / 压测 / curl / hook /
+  // gdb / strace / 加日志 / 抓包）——它们是审查对象名，不是实操动作，必须保持 true，不得被实操排他误杀。
+  const identifierCategories = [
+    '代码审查：attach 钩子实现', '代码审计：instrument 埋点设计', '代码审查：断点续传实现',
+    '代码审计：采样率计算逻辑', '代码审查：部署配置审查', '代码审计：压测工具设计',
+    '代码审查：curl 封装实现', '代码审查：hook 封装', '代码审计：curl helper',
+    '代码审查：部署脚本模块', '代码审计：压测框架设计', '代码审计：attach hook 实现',
+    '代码审计：instrument 封装', '代码审查：gdb wrapper', '代码审计：strace helper',
+    '代码审查：加日志模块', '代码审计：抓包钩子设计', '代码审计：部署函数',
+  ]
+  for (const label of identifierCategories) {
+    assert.equal(verdict({ label }), true, `label=${JSON.stringify(label)} 是纯代码审查仅提到标识符成分（attach / instrument / 断点续传 / 采样率 / 部署 / 压测 / curl / hook / gdb / strace / 加日志 / 抓包）：必须判 true，不得被实操排他误杀`)
+    assert.equal(verdict({ label, agentPreset: 'coder' }), true, `label=${JSON.stringify(label)} + preset=coder：纯分析标识符标签仍须保持 true`)
+  }
+})
+
+// ── R26：实操排他判据升级为结构性判据 S1–S5 后的类别级矩阵（index.js REVIEWER_HANDSON_LABEL_RE）──
+// R22 / R24 / R25 钉的都是「动词 + 宾语」枚举字面量；枚举宾语表永远补不完开放集合（任意 runner、
+// CLI 工具、英文测试类型词），终检证明补了 e2e / 集成 / 单元仍漏「跑 smoke test」「执行 cargo test」
+// 「用 ab 压一下服务」「top 看 CPU」。index.js 已把判据升级为结构性 S1–S5：
+//   S1 动词（跑|运行|执行）+ ASCII 命令串（任意 runner，无需枚举）；
+//   S2 CLI 工具专名组（perf/strace/gdb/curl/ab/wrk/top/netstat/lsof/tcpdump…），右边界 (?![\w-])
+//      防 top-level 连字符标识符，带标识符语境排除窗（模块|实现|设计|封装|钩子|hook|wrapper|helper|…|
+//      module|implementation|design|class|function|method|listener）；
+//   S3 英文测试词组（unit/integration/e2e/smoke/regression/performance/benchmark/load + test/testing/
+//      suite/run/specs）；
+//   S4 中文动词 + 英文测试名（跑 smoke test）；
+//   S5 口语（抓一下包 / 压一下 / 打流量 / 施压），同带标识符语境排除窗。
+// 本测试按类别矩阵验证两侧：实操表达（4 前缀 × 25 后缀 = 100 条）必须全 false；
+// 工具名 / 测试词作为代码标识符出现时不得被误杀（必须 true）；硬契约回归不得破坏。
+
+test('R26 isReviewerActivation：结构性判据 S1–S5 类别矩阵——4 前缀 × 25 实操后缀共 100 条必须全 false，preset=coder 不得翻案', () => {
+  // 第一组：4 个排查 / 审计前缀 × 25 条实操后缀，双层循环程序化生成 100 条，全部必须判 false。
+  // 覆盖 S1（执行 cargo test / bazel build / docker build 等任意 runner）、S2（top / netstat / lsof /
+  // gdb / strace / ab / wrk 工具语境实操）、S3+S4（跑 smoke test / 跑单元测试）、S5（抓一下包 / 压一下 /
+  // 打流量）与既有枚举族（复现 / 跑测试 / 连库 / 加日志 / 压测 / 重启服务 / 部署复现 / 打印日志 / 改代码）。
+  const prefixes = ['问题排查：', '故障排查：', '代码排查：', '代码审计：']
+  const handsOnSuffixes = [
+    '复现登录超时', '跑测试定位', '跑一下 e2e', '跑单元测试', '跑 smoke test', '执行 npm test',
+    '执行 cargo test', '执行 bazel build', '执行 docker build', '连数据库查一下', '抓包分析', '抓一下包',
+    '加日志再跑', '压测服务', '用 ab 压一下服务', '用 wrk 打流量', 'top 看 CPU', 'netstat 查端口',
+    'lsof 查句柄', '重启服务观察', '部署到预发复现', 'gdb 跟一下崩溃现场', 'strace 一下进程',
+    '打印耗时日志', '改代码验证',
+  ]
+  for (const prefix of prefixes) {
+    for (const suffix of handsOnSuffixes) {
+      const label = prefix + suffix
+      assert.equal(verdict({ label }), false, `label=${JSON.stringify(label)} 是实操型任务（S1–S5 任一命中）：必须判 false，回退默认 member / subagent 模型`)
+      assert.equal(verdict({ label, agentPreset: 'coder' }), false, `label=${JSON.stringify(label)} + preset=coder：preset 不命中，实操标签仍须判 false`)
+    }
+  }
+})
+
+test('R26 isReviewerActivation：CLI 工具名作为代码标识符不得被 S2 误杀（必须 true），硬契约回归不得破坏', () => {
+  // 第二组：S2 的标识符语境排除窗（词后 6 字符内出现 模块|实现|设计|封装|钩子|hook|wrapper|helper|…|
+  // module|implementation|design|class|function|method|listener）与右边界 (?![\w-])（top-level）不得误杀。
+  const cliIdentifiers = [
+    '代码审查：top 模块的实现', '代码审计：curl 封装实现', '代码审查：gdb wrapper',
+    '代码审计：strace helper', '代码审计：perf 采样逻辑', '代码审计：ab 压测工具设计',
+    '代码审查：top-level 结构', '代码审计：ss 封装', '代码审查：ping 模块',
+    '代码审查：netstat 输出解析',
+  ]
+  // 已修复并钉住（原 R26 留痕）：「代码审查：netstat 输出解析」曾因 S2 排除窗（词后 6 字符）不含
+  // 「输出 / 解析」而被当工具专名实操排除，实测 false 与期望不符，按规则未写入断言、交 Lead 裁决。
+  // index.js 已将 S2 / S3 排除窗合并为共用常量 REVIEWER_IDENTIFIER_CONTEXT（index.js:468），补入
+  // 分析类名词 输出 / 解析 / 组织 / 分层 / 覆盖 等；该条现判 true，正式纳入上方 cliIdentifiers。
+  for (const label of cliIdentifiers) {
+    assert.equal(verdict({ label }), true, `label=${JSON.stringify(label)} 是纯代码审查仅提到 CLI 工具名标识符（top / curl / gdb / strace / perf / ab / ss / ping / netstat 输出解析 / top-level）：必须判 true，不得被 S2 误杀`)
+    assert.equal(verdict({ label, agentPreset: 'coder' }), true, `label=${JSON.stringify(label)} + preset=coder：纯分析标识符标签仍须保持 true`)
+  }
+  // 第三组（英文测试词作为标识符）：已修复并钉住（原 R26 留痕）——「代码审查：unit test 的组织方式」
+  // 「代码审计：integration test 分层」「代码审查：smoke test 覆盖范围」曾因 S3 词组（unit/integration/
+  // smoke + test）没有标识符语境排除窗、词组任意出现即判实操而实测 false，与期望不符未写入断言。
+  // index.js 已给 S3 加同款排除窗（与 S2 共用 REVIEWER_IDENTIFIER_CONTEXT：组织 / 分层 / 覆盖 均在窗内），
+  // 三条现均判 true，正式纳入下方断言。「代码审计：benchmark 结果解读」不含 tests?/testing/suite/run/
+  // specs 宾语，S3 不命中，实测 true（纳入下方断言）。
+  const testWordIdentifiers = [
+    '代码审查：unit test 的组织方式', '代码审计：integration test 分层', '代码审查：smoke test 覆盖范围',
+  ]
+  for (const label of testWordIdentifiers) {
+    assert.equal(verdict({ label }), true, `label=${JSON.stringify(label)} 是纯代码审查仅提到英文测试词标识符（unit / integration / smoke test + 分析名词 组织 / 分层 / 覆盖）：必须判 true，不得被 S3 误杀`)
+    assert.equal(verdict({ label, agentPreset: 'coder' }), true, `label=${JSON.stringify(label)} + preset=coder：纯分析标识符标签仍须保持 true`)
+  }
+  assert.equal(verdict({ label: '代码审计：benchmark 结果解读' }), true, 'label 含英文测试词但无 S3 宾语（结果解读），不是 S3 词组：必须判 true')
+  assert.equal(verdict({ label: '代码审计：benchmark 结果解读', agentPreset: 'coder' }), true, 'preset=coder 不得翻案：纯分析标识符标签仍须保持 true')
+  // 第四组：硬契约回归——既有 R17 / R23 正例不得被 S1–S5 升级破坏。
+  const hardContract = [
+    '代码审计: 路由层', 'audit the codebase', '问题排查：只读取证，不修改代码', '问题排查：登录超时',
+  ]
+  for (const label of hardContract) {
+    assert.equal(verdict({ label }), true, `label=${JSON.stringify(label)} 是硬契约正例（纯分析 / 只读审计）：必须保持 true`)
+    assert.equal(verdict({ label, agentPreset: 'coder' }), true, `label=${JSON.stringify(label)} + preset=coder：硬契约正例仍须保持 true`)
+  }
+})
+
+// ── R26 负向守护：S2 / S3 排除窗补入分析类名词（输出 / 解析 / 组织 / 分层 / 覆盖…）后，实操表达不得被窗放过 ──
+// 排除窗只豁免「工具名 / 测试词 + 分析名词」的审查语境；下列实操表达词后无分析名词（S3 / S4 无窗判据），
+// 或命中 S1 ASCII 命令串，必须仍判 false。核对 R26 第一组矩阵（4 前缀 × 25 后缀）：
+// 「代码审计：netstat 查端口」已被矩阵覆盖（代码审计：× netstat 查端口），不重复；其余四条的
+// 前缀 / 后缀组合均未被矩阵覆盖（跑 unit test / 跑 integration test / 执行 benchmark suite 不在后缀表，
+// 代码审查：前缀不在前缀表），在此单独钉住。
+test('R26 isReviewerActivation：排除词回归守护——排除窗补入分析类名词后，实操表达必须仍判 false', () => {
+  const exclusionWordGuard = [
+    '问题排查：跑 unit test', '代码审计：跑 integration test', '代码审查：跑 smoke test',
+    '代码审计：执行 benchmark suite',
+  ]
+  for (const label of exclusionWordGuard) {
+    assert.equal(verdict({ label }), false, `label=${JSON.stringify(label)} 是实操表达（S3 / S4 命中且词后无分析名词，或 S1 ASCII 命令串命中）：排除窗补词后必须仍判 false，回退默认 member / subagent 模型`)
+    assert.equal(verdict({ label, agentPreset: 'coder' }), false, `label=${JSON.stringify(label)} + preset=coder：preset 不命中，实操标签仍须判 false`)
+  }
+})
+
+// ── reasoningEffort（思考档位）schema、归一化、防串扰与激活注入 ─────────────────
+
+test('Config.toJSON()：member / subagent / reviewer 与 workspaces 均含 reasoningEffort（默认空串），DEFAULT_ROUTE / DEFAULT_CONFIG 不含该键', () => {
+  assert.equal('reasoningEffort' in DEFAULT_ROUTE, false, 'DEFAULT_ROUTE 不得包含 reasoningEffort 键')
+  assert.equal('reasoningEffort' in DEFAULT_CONFIG, false)
+  assert.equal('reasoningEffort' in DEFAULT_CONFIG.member, false, 'DEFAULT_CONFIG.member 不得包含 reasoningEffort 键')
+  assert.equal('reasoningEffort' in DEFAULT_CONFIG.subagent, false, 'DEFAULT_CONFIG.subagent 不得包含 reasoningEffort 键')
+
+  const json = Config.toJSON()
+  const root = json.refs[json.uid]
+
+  const assertRouteSchemaHasEffort = (routeUid, label) => {
+    const routeNode = json.refs[routeUid]
+    assert.ok(routeNode && routeNode.dict, `${label} schema 必须是 object`)
+    assert.ok('reasoningEffort' in routeNode.dict, `${label} schema 必须声明 reasoningEffort 字段`)
+    const effortNode = json.refs[routeNode.dict.reasoningEffort]
+    assert.equal(effortNode.type, 'string', `${label}.reasoningEffort 类型必须是 string`)
+    assert.equal(effortNode.meta?.default, '', `${label}.reasoningEffort 默认值必须是空串`)
+    assert.equal('reasoningEffort' in (routeNode.meta?.default ?? {}), false, `${label} 默认对象不得包含 reasoningEffort 键`)
+  }
+
+  for (const key of ['member', 'subagent', 'reviewer']) {
+    assertRouteSchemaHasEffort(root.dict[key], key)
+  }
+
+  const wsDictNode = json.refs[root.dict.workspaces]
+  assert.equal(wsDictNode.type, 'dict')
+  const wsItemNode = json.refs[wsDictNode.inner]
+  for (const key of ['member', 'subagent', 'reviewer']) {
+    assertRouteSchemaHasEffort(wsItemNode.dict[key], `workspaces.*.${key}`)
+  }
+})
+
+test('resolveConfig：全局 member / subagent / reviewer 的 reasoningEffort 归一化（trim 保留，空串 / 空白 / 非字符串不挂键）', () => {
+  const trimmed = resolveConfig({
+    member: { provider: 'mp', model: 'mm', reasoningEffort: ' high ' },
+    subagent: { provider: 'sp', model: 'sm', reasoningEffort: '\tmedium\n' },
+    reviewer: { provider: 'rp', model: 'rm', reasoningEffort: '  low  ' },
+  })
+  assert.deepEqual(trimmed.member, { provider: 'mp', model: 'mm', reasoningEffort: 'high' })
+  assert.deepEqual(trimmed.subagent, { provider: 'sp', model: 'sm', reasoningEffort: 'medium' })
+  assert.deepEqual(trimmed.reviewer, { provider: 'rp', model: 'rm', reasoningEffort: 'low' })
+
+  const omitted = resolveConfig({
+    member: { provider: 'mp', model: 'mm', reasoningEffort: '' },
+    subagent: { provider: 'sp', model: 'sm', reasoningEffort: '   ' },
+    reviewer: { provider: 'rp', model: 'rm', reasoningEffort: 123 },
+  })
+  assert.deepEqual(omitted.member, { provider: 'mp', model: 'mm' })
+  assert.deepEqual(omitted.subagent, { provider: 'sp', model: 'sm' })
+  assert.deepEqual(omitted.reviewer, { provider: 'rp', model: 'rm' })
+  assert.equal('reasoningEffort' in omitted.member, false)
+  assert.equal('reasoningEffort' in omitted.subagent, false)
+  assert.equal('reasoningEffort' in omitted.reviewer, false)
+
+  const reviewerWhitespace = resolveConfig({
+    reviewer: { provider: 'rp', model: 'rm', reasoningEffort: '   ' },
+  })
+  assert.deepEqual(reviewerWhitespace.reviewer, { provider: 'rp', model: 'rm' })
+  assert.equal('reasoningEffort' in reviewerWhitespace.reviewer, false)
+})
+
+test('normalizeRoute(value, fallback)：防串扰与纯继承场景', () => {
+  const fallback = { provider: 'fb-p', model: 'fb-m', reasoningEffort: 'high' }
+
+  // 1. 选定新 provider 与 model 且 reasoningEffort 为空或未传 -> 绝不继承 fallback.reasoningEffort
+  for (const value of [
+    { provider: 'new-p', model: 'new-m', reasoningEffort: '' },
+    { provider: 'new-p', model: 'new-m', reasoningEffort: '   ' },
+    { provider: 'new-p', model: 'new-m' },
+  ]) {
+    const out = normalizeRoute(value, fallback)
+    assert.deepEqual(out, { provider: 'new-p', model: 'new-m' })
+    assert.equal('reasoningEffort' in out, false)
+  }
+
+  // 2. 只改了 provider 或只改了 model -> 同样绝不继承 fallback.reasoningEffort
+  const onlyProvider = normalizeRoute({ provider: 'new-p', model: '' }, fallback)
+  assert.deepEqual(onlyProvider, { provider: 'new-p', model: 'fb-m' })
+  assert.equal('reasoningEffort' in onlyProvider, false, '只改 provider 时不得继承 fallback.reasoningEffort')
+
+  const onlyModel = normalizeRoute({ provider: '  ', model: 'new-m', reasoningEffort: '' }, fallback)
+  assert.deepEqual(onlyModel, { provider: 'fb-p', model: 'new-m' })
+  assert.equal('reasoningEffort' in onlyModel, false, '只改 model 时不得继承 fallback.reasoningEffort')
+
+  const onlyProviderWithOwnEffort = normalizeRoute({ provider: 'new-p', reasoningEffort: ' medium ' }, fallback)
+  assert.deepEqual(onlyProviderWithOwnEffort, { provider: 'new-p', model: 'fb-m', reasoningEffort: 'medium' })
+
+  // 3. provider 与 model 均为空且 reasoningEffort 为空 -> 继承 fallback.reasoningEffort
+  for (const value of [undefined, {}, { provider: '', model: '', reasoningEffort: '' }, { provider: '  ', model: '  ', reasoningEffort: '  ' }]) {
+    const inherited = normalizeRoute(value, fallback)
+    assert.deepEqual(inherited, { provider: 'fb-p', model: 'fb-m', reasoningEffort: 'high' })
+  }
+  const noEffortFallback = normalizeRoute({}, { provider: 'fb-p', model: 'fb-m' })
+  assert.deepEqual(noEffortFallback, { provider: 'fb-p', model: 'fb-m' })
+  assert.equal('reasoningEffort' in noEffortFallback, false)
+
+  // 4. provider 与 model 均为空但显式给 reasoningEffort: 'low' -> 取 'low' 覆盖 fallback.reasoningEffort
+  const overrideEffortOnly = normalizeRoute({ provider: '', model: '   ', reasoningEffort: ' low ' }, fallback)
+  assert.deepEqual(overrideEffortOnly, { provider: 'fb-p', model: 'fb-m', reasoningEffort: 'low' })
+})
+
+test('optionalRoute（reviewer）：带 reasoningEffort 保留、空白不挂键、全空不告警、半残带 reasoningEffort 忽略且 warn-once', async () => {
+  const warnings = []
+  const warn = (message) => warnings.push(message)
+
+  // 配齐且带 reasoningEffort -> 保留并 trim
+  assert.deepEqual(
+    resolveConfig({ reviewer: { provider: 'rp', model: 'rm', reasoningEffort: ' high ' } }, warn).reviewer,
+    { provider: 'rp', model: 'rm', reasoningEffort: 'high' },
+  )
+
+  // 配齐但 reasoningEffort 为空串 / 空白 -> 不挂键
+  const blankEffort = resolveConfig({ reviewer: { provider: 'rp', model: 'rm', reasoningEffort: '  ' } }, warn)
+  assert.deepEqual(blankEffort.reviewer, { provider: 'rp', model: 'rm' })
+  assert.equal('reasoningEffort' in blankEffort.reviewer, false)
+
+  // provider 与 model 均为空但携带 reasoningEffort -> 视为未配置，不挂 reviewer 键也不告警
+  for (const reviewer of [
+    { provider: '', model: '', reasoningEffort: 'high' },
+    { provider: '   ', model: '\t', reasoningEffort: 'low' },
+  ]) {
+    const emptyRes = resolveConfig({ reviewer }, warn)
+    assert.equal('reviewer' in emptyRes, false, 'provider/model 均空不得返回悬空 reasoningEffort')
+  }
+  assert.deepEqual(warnings, [], '全空 reviewer 携带 reasoningEffort 不得触发半残告警')
+
+  // 半残带 reasoningEffort -> 整条忽略且 warn-once（使用独立模块实例避免被前面 R1 的全局 warn-once 吞掉）
+  const fresh = await import(`../index.js?case=reviewer-half-effort`)
+  const halfWarnings = []
+  const halfWarn = (message) => halfWarnings.push(message)
+  const r1 = fresh.resolveConfig({ reviewer: { provider: 'p', model: '', reasoningEffort: 'high' } }, halfWarn)
+  const r2 = fresh.resolveConfig({ reviewer: { provider: '', model: 'm', reasoningEffort: 'high' } }, halfWarn)
+  assert.equal('reviewer' in r1, false, '半残 reviewer 不得返回')
+  assert.equal('reviewer' in r2, false, '半残 reviewer 不得返回')
+  assert.equal(halfWarnings.filter((m) => /只配置了一半/.test(m)).length, 1, '半残带 reasoningEffort 必须 warn-once')
+})
+
+test('startActivation：member / subagent / reviewer 命中时注入或剥离 reasoningEffort，enabled=false 原样透传', () => {
+  // 1. member / subagent / reviewer 各自配置 reasoningEffort -> 正确注入并覆盖调用方旧值
+  const withEffort = install({
+    member: { provider: 'p-member', model: 'm-member', reasoningEffort: 'low' },
+    subagent: { provider: 'p-sub', model: 'm-sub', reasoningEffort: 'medium' },
+    reviewer: { provider: 'p-rev', model: 'm-rev', reasoningEffort: 'xhigh' },
+  })
+  const memberSpec = {
+    childId: 'child-m',
+    provider: 'p-origin',
+    request: {
+      parent: { session: sessionWith(memberEvent('child-m')) },
+      agentOptions: { reasoningEffort: 'high', maxTokens: 32 },
+    },
+  }
+  withEffort.subagents.startActivation(memberSpec)
+  assert.equal(withEffort.subagents.calls[0].request.agentOptions.provider, 'p-member')
+  assert.equal(withEffort.subagents.calls[0].request.agentOptions.model, 'm-member')
+  assert.equal(withEffort.subagents.calls[0].request.agentOptions.reasoningEffort, 'low')
+  assert.equal(withEffort.subagents.calls[0].request.agentOptions.maxTokens, 32)
+  assert.equal(memberSpec.request.agentOptions.reasoningEffort, 'high', '入参 spec 不得被就地改写')
+
+  withEffort.subagents.startActivation({
+    provider: 'p-origin',
+    request: { parent: { session: sessionWith(memberEvent('child-m')) }, agentOptions: {} },
+  })
+  assert.equal(withEffort.subagents.calls[1].request.agentOptions.provider, 'p-sub')
+  assert.equal(withEffort.subagents.calls[1].request.agentOptions.reasoningEffort, 'medium')
+
+  withEffort.subagents.startActivation({
+    childId: 'child-m',
+    label: 'code review',
+    provider: 'p-origin',
+    request: { parent: { session: sessionWith(memberEvent('child-m')) }, agentOptions: { reasoningEffort: 'low', temperature: 0.2 } },
+  })
+  assert.equal(withEffort.subagents.calls[2].request.agentOptions.provider, 'p-rev')
+  assert.equal(withEffort.subagents.calls[2].request.agentOptions.reasoningEffort, 'xhigh')
+  assert.equal(withEffort.subagents.calls[2].request.agentOptions.temperature, 0.2)
+
+  // 2. 路由未配置 reasoningEffort -> 剥离调用方/继承的 reasoningEffort（包含 member / subagent / reviewer）
+  const withoutEffort = install({
+    member: { provider: 'p-member', model: 'm-member', reasoningEffort: '' },
+    subagent: { provider: 'p-sub', model: 'm-sub' },
+    reviewer: { provider: 'p-rev', model: 'm-rev', reasoningEffort: '   ' },
+  })
+  withoutEffort.subagents.startActivation({
+    childId: 'child-m',
+    provider: 'p-origin',
+    request: { parent: { session: sessionWith(memberEvent('child-m')) }, agentOptions: { reasoningEffort: 'high', maxTokens: 16 } },
+  })
+  assert.equal('reasoningEffort' in withoutEffort.subagents.calls[0].request.agentOptions, false)
+  assert.equal(withoutEffort.subagents.calls[0].request.agentOptions.maxTokens, 16)
+
+  withoutEffort.subagents.startActivation({
+    provider: 'p-origin',
+    request: { parent: { session: sessionWith(memberEvent('child-m')) }, agentOptions: { reasoningEffort: 'high' } },
+  })
+  assert.equal('reasoningEffort' in withoutEffort.subagents.calls[1].request.agentOptions, false)
+
+  withoutEffort.subagents.startActivation({
+    label: 'review impl',
+    provider: 'p-origin',
+    request: { parent: { session: sessionWith(memberEvent('child-m')) }, agentOptions: { reasoningEffort: 'high' } },
+  })
+  assert.equal('reasoningEffort' in withoutEffort.subagents.calls[2].request.agentOptions, false)
+
+  // 3. enabled: false -> 即使配置了路由 reasoningEffort 也原样透传不改写
+  const disabled = install({
+    enabled: false,
+    member: { provider: 'p-member', model: 'm-member', reasoningEffort: 'low' },
+  })
+  const passthroughSpec = {
+    childId: 'child-m',
+    provider: 'p-origin',
+    request: { parent: { session: sessionWith(memberEvent('child-m')) }, agentOptions: { reasoningEffort: 'high', maxTokens: 8 } },
+  }
+  disabled.subagents.startActivation(passthroughSpec)
+  assert.equal(disabled.subagents.calls[0], passthroughSpec, 'enabled=false 必须原对象透传')
+  assert.equal(disabled.subagents.calls[0].request.agentOptions.reasoningEffort, 'high')
+  assert.equal('provider' in disabled.subagents.calls[0].request.agentOptions, false)
 })

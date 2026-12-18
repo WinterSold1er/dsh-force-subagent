@@ -259,3 +259,38 @@ test('W9 无开启记录且 agent 无 session（gateSession 缺失）：放行�
   apply(host.ctx)
   await assertAllowed(t, host, 'wait_agent', { id: 'lead-1' }, 'W9 gateSession 缺失')
 })
+
+// ---- 第 3 轮：按 turn + 真人消息条数分键的去重锚点（wait-spin） ----
+
+test('W-N1 同一 turn 连续两次 wait_agent 提醒一次；插话（真人消息）后再空转 → 必须再提醒一次', async (t) => {
+  const host = leadHost()
+  apply(host.ctx)
+  const events = [runEvent('on'), turnStart(1), toolCall('wait_agent', 'call-prev-wait'), currentCall('wait_agent')]
+  const agent = leadAgent(events)
+  await gateOutcome(host, execOf('wait_agent', agent))
+  assert.equal(agent.notices.length, 1, 'W-N1：首次空转必须投递 1 条提醒')
+  // 同 turn 同 N（仍 0 条真人消息）再次调用 → 不重复提醒（R-1 回归）。
+  await gateOutcome(host, execOf('wait_agent', agent))
+  assert.equal(agent.notices.length, 1, 'W-N1：同 turn 不插话不得重复提醒')
+  // 插话落地：同 turn 内追加一条真人 user/message（模拟 agent/inbox/spliced 落地的「下一步」）。
+  events.push({ type: 'user/message', data: { source: { kind: 'user' } } })
+  await gateOutcome(host, execOf('wait_agent', agent))
+  assert.equal(agent.notices.length, 2, `W-N1：插话后必须再提醒一次，实际 ${agent.notices.length} 条`)
+  const text = agent.notices[1]?.content?.[0]?.text ?? ''
+  assert.match(text, /list_agents|team_task_list/, `W-N1：插话提醒必须仍是空转文案，实际「${text}」`)
+  assert.equal(agent.notices[0]?.content?.[0]?.text, agent.notices[1]?.content?.[0]?.text, 'W-N1：两次提醒文案一致（共用 waitGateReminder）')
+})
+
+test('W-N2 追加机器消息（force-subagent / system-reminder）→ 不得重新提醒（防递归）', async (t) => {
+  const host = leadHost()
+  apply(host.ctx)
+  const events = [runEvent('on'), turnStart(1), toolCall('wait_agent', 'call-prev-wait'), currentCall('wait_agent')]
+  const agent = leadAgent(events)
+  await gateOutcome(host, execOf('wait_agent', agent))
+  assert.equal(agent.notices.length, 1, 'W-N2：首次空转必须投递 1 条提醒')
+  // 插件自注入 / 系统提醒类消息不计入真人消息条数 → 去重键不变 → 不得重复提醒。
+  events.push({ type: 'user/message', data: { source: { kind: 'force-subagent' } } })
+  events.push({ type: 'user/message', data: { source: { kind: 'system-reminder' } } })
+  await gateOutcome(host, execOf('wait_agent', agent))
+  assert.equal(agent.notices.length, 1, `W-N2：机器消息不得触发重提醒，实际 ${agent.notices.length} 条`)
+})

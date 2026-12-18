@@ -15,7 +15,7 @@ rc.2 把旧的 Team 工具删了、改了 schema，并把看板工具挂到**会
 - **rc.2 默认是 standard 档**；在会话里打开 Team 开关后 `team_task_*` 才可见，此时进入 team 档。探测不到工具面时按 standard 档兜底（不会猜成 team 档）。
 - **提示词只点名当前档位真实存在的工具**：team 档才出现 `team_task_*` 与 `interrupt_agent`（后者还要求会话里真的可见）；standard 档只出现 `subagent` / `subagent_fork` / `send_message` / `list_agents` / `wait_agent` / `todo_write`。
 - **rc.2 的委派路径**：用 `subagent`（同进程）或 `subagent_fork`（继承上下文）创建成员；`list_agents` 查看成员（无参数，返回名字）；`send_message({ agent: 成员名, message })` 交回或追问；`wait_agent` 等待。没有 `spawn_teammate`，`send_message` 也没有 `target` / `agent_id`。
-- **门禁只提醒、不阻断**：`[team-gate]` 提醒后工具照常执行，每 turn 内按「段」重新计数：每段（每条真人消息之后）派发前至多一条、派发后至多一条，合计至多两条；用户中途插话（新的用户消息）后该段重新计数，新 turn 令牌变化后重新提醒。派发过成员只让 `read` / `grep` / `glob` 的校验动作静默，`write` / `edit` / `bash` / `run_code` 等仍会提醒（派发过一次 ≠ 整轮免检）。
+- **门禁只提醒、不阻断**：`[team-gate]` 提醒后工具照常执行。Lead 门禁按段（每条真人消息之后）分派发前 / 派发后两阶段分别计数：首次命中受门禁工具立即提醒，之后每累计 3 次受门禁工具调用再提醒一次（第 1、4、7、10… 次）；用户中途插话（新的用户消息）或新 turn 令牌变化自动重置计数；提醒文案含当前是本段第 N 次受门禁调用。Lead 可调用专用工具 `self_work_intent({ reason })`（reason 必填非空）做「编排型自查声明」后关闭本段提醒，下一条真人消息或新 turn 自动恢复——调研 / 排查 / 对比 / 评估 / 资料检索 / 技术咨询类任务必须派发 subagents、不得调用该工具；仅非调研类任务在少量自查显著帮助编排时可先做最小范围自查（详见 §3）。派发过成员只让 `read` / `grep` / `glob` 的校验动作静默（且不计数），`write` / `edit` / `bash` / `run_code` 等仍会按上述节奏提醒（派发过一次 ≠ 整轮免检）。
 - **`/using-agent-team on|off|<task>` 语义不变**：`on`/裸命令开启，`off` 关闭，其它文本视为开启并附带持续任务；开关存在会话事件里，不落盘。
 
 ## 2. 实现事实（rc.2 破坏性变更 + 证据）
@@ -50,7 +50,8 @@ rc.2 把旧的 Team 工具删了、改了 schema，并把看板工具挂到**会
 - **监控面 = 除编排动作外的全部工具**：`mcp__*`、`office_*`、未枚举的插件工具都按「Lead 亲自下场」处理，不再维护 17 个硬编码名字。
 - **哪些豁免**：`VALIDATION_TOOLS`（`read` / `grep` / `glob`）仅当**本轮已派发**（`DISPATCH_TOOLS` = `subagent` / `subagent_fork` / `workflow`）时静默；未派发时同样提醒。
 - **派发过一次 ≠ 整轮免检**：`write` / `edit` / `apply_patch` / `str_replace_editor` / `bash` / `run_code` / `terminal_*` / `web_fetch` / `web_search` / `read_image` / `pwsh` 及未枚举工具，无论本轮是否派发过都提醒（`leadGateReminder` 的两态文案按 `dispatched` 与档位措辞）。
-- **每段派发前 / 派发后各至多一次**：`remindOnce` 去重 key 为 `lead-evidence:${turnStart}:${pre-dispatch|post-dispatch}:${humanMessageCount}`（`turnStart` = 最后一个 `turn/start` 的下标；`humanMessageCount` = 本轮内 `source.kind === 'user'` 的 `user/message` 条数，只有真人消息计入，和 `wait-spin` / `member-gate` / `flat-delegation` 同口径），容器是 `WeakMap<会话对象, Set<key>>`；同一段（同 turnStart + 同 N）同阶段只投递一次，派发前 / 派发后两阶段互不吞噬（同段合计至多两条）；用户中途插话（N 变化）后 key 变化即重新计数，新 turn 令牌变化后重新提醒。
+- **每段按阶段计数重提醒（2026-12-18 起）**：Lead 门禁按段（每条真人消息之后）分派发前 / 派发后两阶段分别计数——计数 key 为 `${phase}:${segmentKey}`（`phase` = `pre-dispatch|post-dispatch`；`segmentKey = ${turnStart}:${humanMessageCount}`，`turnStart` = 最后一个 `turn/start` 的下标；`humanMessageCount` = 本轮内 `source.kind === 'user'` 的 `user/message` 条数，只有真人消息计入，和 `wait-spin` / `member-gate` / `flat-delegation` 同口径），容器是 `WeakMap<会话对象, Map<key, number>>`（内存态、不落盘）。首次命中受门禁工具立即提醒，之后每累计 3 次命中再提醒一次（第 1、4、7、10… 次），其余命中只放行不追加提醒；两阶段互不吞噬、各自计数；用户中途插话（N 变化）或新 turn 令牌变化后 segmentKey 变化即重新计数。提醒仍经既有 `agent.inject` + `[team-gate]` notice 通道投递，同一计数点不重复；某段已关闭提醒（见下条）后直接放行、不计数不提醒。
+- **Lead 编排型自查 `self_work_intent`**：专用工具 `self_work_intent({ reason })`（`reason` 必填非空，`additionalProperties: false`）经 `ctx.tools.register` 注册，是 Lead 的「编排型自查声明」（委派政策更新，取代旧的「有意自己完成本段」口径）：**调研 / 排查 / 对比 / 评估 / 资料检索 / 技术咨询类任务必须拆成子任务派发 subagents，Lead 不先自行调研、不得调用本工具**；非调研类任务（实现、修改、配置、部署、修复等）仅在「少量定向自查能显著帮助拆分与编排」时才可先做最小范围自查（不顺手完成实现），自查后立即派发；调用前按【先判断】步骤逐项判断，`reason` 写明任务类型、缺少的编排信息、自查范围与自查后的拆分派发方案。调用成功后关闭当前段的 `[team-gate]` 提醒（成功文案同步改为「已记录本段编排型自查声明并关闭 [team-gate] 提醒」口径，最终措辞以 `index.js` 为准），下一条真人消息或新 turn 自动恢复提醒；schema / execute 的拒绝分支不变。状态为内存态（`WeakMap<会话对象, { segmentKey, reason, at }>`），宿主重启 / 插件重载即恢复默认提醒、不落盘；工具调用本身留在会话记录中供用户查看，且工具自身调用不触发门禁；成员身份（`role === 'teammate'` 或 `delegationDepth >= 1`）或未开启 `/using-agent-team` 的会话调用被拒（返回 `ok: false`）。`tools` 服务或 `register` 缺失时静默降级（提醒与 nudge 文案不点名该工具），`register` 抛错时只 warn 一次；`leadGateSentence` / `leadGateReminder` 的关闭提示与 `/using-agent-team` 命令 notice 同步新政策口径。设计依据：`docs/superpowers/specs/2026-12-18-lead-gate-recurring-reminder-design.md`。
 - **只提醒、不阻断**：全插件没有任何 `{ kind: 'deny' }` 返回，提醒经 `agent.inject` 以 notice 形态投递后 `return next()`。
 - **无委派能力档**：提醒直说「无法派发成员，工具由你直接执行」，并提示检查 `subagent` 服务与 `maxDepth`。
 - **fail-open**：无 session、事件不可读、找不到 `turn/start`、读取抛错 → 放行 + `warnFailOpen` 只 warn 一次。
@@ -90,10 +91,10 @@ rc.2 把旧的 Team 工具删了、改了 schema，并把看板工具挂到**会
 在仓库根目录执行：
 
 ```bash
-# 1) 全量测试（含 tests/verify/ 的 18 个契约用例）：期望 `ℹ tests 682`、`ℹ pass 682`、`ℹ fail 0`
+# 1) 全量测试（含 tests/verify/ 的 20 个契约用例）：期望 `ℹ tests 768`、`ℹ pass 768`、`ℹ fail 0`（768 为下限，新增用例只增不减）
 node --test "tests/**/*.test.js"
 
-# 2) `/using-agent-team` 契约验收（单独复看那 18 个用例）：期望 `ℹ pass 18`、`ℹ fail 0`
+# 2) `/using-agent-team` 契约验收（单独复看那 20 个用例）：期望 `ℹ pass 20`、`ℹ fail 0`
 node --test tests/verify/
 
 # 3) 注入文本不再包含 rc.2 已删除的工具名：期望无输出（grep 退出码 1）
@@ -102,9 +103,9 @@ grep -n "spawn_teammate" index.js
 # 4) 探测失败必须降级、不得猜成 team：期望 3 行（fallbackCapabilities 定义、Team 开关 ON 时还原看板、standard 兜底）
 grep -n "const fallbackCapabilities\|return STANDARD_CAPABILITIES\|board: true" index.js
 
-# 5) 门禁必须保留「派发后仍提醒」：期望命中 VALIDATION_TOOLS 的条件豁免与 leadGateReminder 调用
+# 5) 门禁必须保留「派发后仍提醒」：期望命中 VALIDATION_TOOLS 的条件豁免与 leadGateReminder 调用（各 1 行）
 grep -n "VALIDATION_TOOLS.has(tool) && dispatched" index.js
-grep -n "leadGateReminder(caps, tool, dispatched)" index.js
+grep -n "leadGateReminder(caps, tool, dispatched, humanMessageCount, count, optOutToolReady)" index.js
 
 # 6) 探测失败必须覆盖「空清单」判据（不当成确认没有委派工具）：期望命中 1 行
 grep -n "工具面探测结果为空" index.js

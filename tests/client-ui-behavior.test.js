@@ -579,6 +579,33 @@ test('审查卡继承提示：全局 reviewer 已配置时点名继承的具体�
     '全局 member 没配置时成员卡仍走缺省文案');
 });
 
+test('审查卡描述：点名排查 / 找问题类工作且提示 name="reviewer"，hint 回退说明不变', () => {
+  const env = makeEnv({
+    config: { value: { enabled: true, workspaces: {} }, revision: 1 },
+    policy: { status: 'ready', value: { enabled: false, allowedModels: [] } },
+    workspaces: WORKSPACES,
+    catalog: CATALOG_OK,
+  });
+  const panel = env.panel();
+  const tree = panel.render();
+
+  const descs = collectNodes(tree).filter(function (node) {
+    return node.props !== undefined && node.props.className === 'fsx-card-desc'
+      && textOf(node.children).indexOf('name="reviewer"') >= 0;
+  });
+  assert.equal(descs.length, 1, '审查卡描述必须恰好出现一次');
+  const descText = textOf(descs[0].children);
+  assert.ok(descText.indexOf('排查') >= 0, '审查卡描述必须点名「排查」，用户才能知道这张卡管排查 / 找问题类工作，实际：' + descText);
+  assert.ok(descText.indexOf('找问题') >= 0, '审查卡描述必须点名「找问题」，与 reviewer 判据（问题排查 / 找问题 / 故障排查 等词组）口径一致，实际：' + descText);
+  assert.ok(descText.indexOf('name="reviewer"') >= 0, '审查卡描述必须点名 name="reviewer"，用户才知道这张卡管的是哪个成员，实际：' + descText);
+  assert.ok(descText.indexOf('reviewer-1') >= 0, '审查卡描述必须点名 reviewer-1 等命名族，实际：' + descText);
+
+  const hint = findById(tree, 'fsx-reviewerProvider-hint');
+  assert.equal(hint.length, 1, '审查卡仍必须有 aria-describedby 指向的提示');
+  assert.equal(textOf(hint[0].children), '留空则回退到成员 / 子代理路由',
+    '未选工作区时审查卡的 hint 仍须是「留空则回退到成员 / 子代理路由」，与 hint 文案保持一致');
+});
+
 test('审查路由可单独选择：只改 reviewer 不会串到成员 / 子代理，保存载荷三条路由各自独立', async () => {
   const env = makeEnv({
     config: { value: { enabled: true, workspaces: {} }, revision: 12 },
@@ -1150,4 +1177,242 @@ test('parseMemberLimit 与 parseDepthLimit：只接受各自区间内的整数�
   assert.deepEqual(plain(__test.parseCapacitySnapshot({ status: 'ready', value: { maxActiveSubagents: 16 } })), { limit: 16, depth: null });
   assert.ok(__test.capacityStatusText({ status: 'ready', value: { maxActiveSubagents: 16, maxDepth: 2 } }).text.indexOf('嵌套深度上限 2') >= 0);
   assert.equal(__test.capacityStatusText({ status: 'unavailable', value: null }), null, '未就绪快照不得伪造当前值');
+});
+
+test('思考强度菜单：不同模型渲染各自档位、切换模型或 Provider 自动重置、保存与清除 reasoningEffort', async () => {
+  const catalogWithEfforts = {
+    ok: true,
+    value: {
+      groups: [
+        {
+          id: 'deepseek',
+          name: 'DeepSeek',
+          models: [
+            {
+              id: 'deepseek-reasoner',
+              name: 'DeepSeek Reasoner',
+              reasoning: {
+                efforts: [
+                  { id: 'off', name: 'Off', description: '关闭思考' },
+                  { id: 'low', name: 'Low', description: '轻量推理' },
+                  { id: 'high', name: 'High', description: '默认深度推理' },
+                  { id: 'max', name: 'Max', description: '最大思考深度' },
+                ],
+                defaultEffort: 'high',
+              },
+            },
+          ],
+        },
+        {
+          id: 'anthropic',
+          name: 'Anthropic',
+          models: [
+            {
+              id: 'claude-opus-4-7',
+              name: 'Claude Opus 4.7',
+              reasoning: {
+                efforts: [
+                  { id: 'off', name: 'Off' },
+                  { id: 'minimal', name: 'Minimal' },
+                  { id: 'low', name: 'Low' },
+                  { id: 'medium', name: 'Medium' },
+                  { id: 'high', name: 'High' },
+                  { id: 'xhigh', name: 'XHigh' },
+                  { id: 'max', name: 'Max' },
+                ],
+              },
+            },
+            {
+              id: 'claude-opus-5-5',
+              name: 'Claude Opus 5.5',
+              reasoning: {
+                efforts: [
+                  { id: 'low', name: 'Low' },
+                  { id: 'medium', name: 'Medium' },
+                  { id: 'high', name: 'High' },
+                  { id: 'xhigh', name: 'XHigh' },
+                  { id: 'max', name: 'Max' },
+                ],
+              },
+            },
+          ],
+        },
+        {
+          id: 'openai',
+          name: 'OpenAI',
+          models: [
+            { id: 'gpt-4o', name: 'GPT-4o' },
+          ],
+        },
+      ],
+      failures: [],
+    },
+  };
+
+  const env = makeEnv({
+    config: {
+      value: {
+        enabled: true,
+        mode: 'nested',
+        reviewer: { provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'max' },
+        workspaces: {
+          '/repo/a': {
+            member: { provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'low' },
+            subagent: { provider: 'anthropic', model: 'claude-opus-4-7', reasoningEffort: 'xhigh' },
+            reviewer: { provider: 'openai', model: 'gpt-4o' },
+          },
+        },
+      },
+      revision: 1,
+    },
+    policy: { status: 'ready', value: { enabled: false, allowedModels: [] } },
+    workspaces: WORKSPACES,
+    catalog: catalogWithEfforts,
+  });
+
+  const panel = env.panel();
+  panel.render();
+  await settle();
+  let tree = panel.render();
+  findById(tree, 'fsx-workspace')[0].props.onChange({ target: { value: '/repo/a' } });
+  tree = panel.render();
+  tree = panel.render();
+
+  // 全局继承提示应展示全局 reviewer 的 reasoningEffort
+  const reviewerProviderHint = findById(tree, 'fsx-reviewerProvider-hint')[0];
+  assert.ok(textOf(reviewerProviderHint).indexOf('deepseek / deepseek-reasoner (max)') >= 0,
+    '继承提示必须展示全局路由的 reasoningEffort：' + textOf(reviewerProviderHint));
+
+  // 三张卡同时呈现不同思考强度菜单
+  const memberEffortSelect = findById(tree, 'fsx-memberEffort')[0];
+  const subagentEffortSelect = findById(tree, 'fsx-subagentEffort')[0];
+  const reviewerEffortSelect = findById(tree, 'fsx-reviewerEffort')[0];
+
+  assert.equal(memberEffortSelect.props.disabled, false);
+  assert.equal(memberEffortSelect.props.value, 'low');
+  assert.deepEqual(optionValues(memberEffortSelect), ['', 'off', 'low', 'high', 'max']);
+  assert.equal(collectNodes(memberEffortSelect.children)[0].children[0], '模型默认（High）');
+  assert.equal(textOf(findById(tree, 'fsx-memberEffort-hint')[0]), '轻量推理');
+
+  assert.equal(subagentEffortSelect.props.disabled, false);
+  assert.equal(subagentEffortSelect.props.value, 'xhigh');
+  assert.deepEqual(optionValues(subagentEffortSelect), ['', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+
+  assert.equal(reviewerEffortSelect.props.disabled, true, '不支持思考强度的 gpt-4o 必须禁用思考强度下拉');
+  assert.deepEqual(optionValues(reviewerEffortSelect), ['']);
+  assert.equal(collectNodes(reviewerEffortSelect.children)[0].children[0], '不支持思考强度');
+
+  // 切换 member 模型到不支持思考强度的 openai/gpt-4o，必须把 memberEffort 重置为 ''
+  findById(tree, 'fsx-memberProvider')[0].props.onChange({ target: { value: 'openai' } });
+  tree = panel.render();
+  assert.equal(findById(tree, 'fsx-memberModel')[0].props.value, 'gpt-4o');
+  assert.equal(findById(tree, 'fsx-memberEffort')[0].props.value, '', '切换 provider 必须重置 effort');
+  assert.equal(findById(tree, 'fsx-memberEffort')[0].props.disabled, true);
+
+  // 切换到 anthropic：首模型是 claude-opus-4-7，选中 max 后同 provider 下换模型到 claude-opus-5-5，必须重置 effort
+  findById(tree, 'fsx-memberProvider')[0].props.onChange({ target: { value: 'anthropic' } });
+  tree = panel.render();
+  findById(tree, 'fsx-memberEffort')[0].props.onChange({ target: { value: 'max' } });
+  tree = panel.render();
+  assert.equal(findById(tree, 'fsx-memberEffort')[0].props.value, 'max');
+
+  findById(tree, 'fsx-memberModel')[0].props.onChange({ target: { value: 'claude-opus-5-5' } });
+  tree = panel.render();
+  assert.equal(findById(tree, 'fsx-memberEffort')[0].props.value, '', '切换 model 必须把旧模型的 effort 重置为 ""');
+  assert.deepEqual(optionValues(findById(tree, 'fsx-memberEffort')[0]), ['', 'low', 'medium', 'high', 'xhigh', 'max']);
+
+  // 修改 memberEffort 为 high，并把 subagentEffort 切回 ''（模型默认），保存后验证 payload
+  findById(tree, 'fsx-memberEffort')[0].props.onChange({ target: { value: 'high' } });
+  findById(tree, 'fsx-subagentEffort')[0].props.onChange({ target: { value: '' } });
+  tree = panel.render();
+  findById(tree, 'fsx-save')[0].props.onClick();
+  await settle();
+
+  assert.equal(env.mutations.length, 1);
+  const savedWs = plain(env.mutations[0].operations).find((op) => op.path[0] === 'workspaces').value['/repo/a'];
+  assert.deepEqual(savedWs.member, { provider: 'anthropic', model: 'claude-opus-5-5', reasoningEffort: 'high' });
+  assert.deepEqual(savedWs.subagent, { provider: 'anthropic', model: 'claude-opus-4-7' });
+  assert.equal('reasoningEffort' in savedWs.subagent, false, '切回模型默认并保存后必须清除 reasoningEffort 键');
+  assert.deepEqual(savedWs.reviewer, { provider: 'openai', model: 'gpt-4o' });
+});
+
+test('策略白名单启用时（allowedModels 仅有 provider/model），仍能关联 modelCatalog 的 reasoning 元数据', async () => {
+  const env = makeEnv({
+    config: {
+      value: {
+        enabled: true,
+        mode: 'nested',
+        workspaces: {
+          '/repo/a': {
+            member: { provider: 'deepseek', model: 'deepseek-reasoner' },
+          },
+        },
+      },
+      revision: 1,
+    },
+    policy: {
+      status: 'ready',
+      value: {
+        enabled: true,
+        allowedModels: [
+          { provider: 'deepseek', model: 'deepseek-reasoner' },
+          { provider: 'openai', model: 'gpt-4o' },
+        ],
+      },
+    },
+    workspaces: WORKSPACES,
+    catalog: {
+      ok: true,
+      value: {
+        groups: [
+          {
+            id: 'deepseek',
+            name: 'DeepSeek',
+            models: [{
+              id: 'deepseek-reasoner',
+              name: 'DeepSeek Reasoner',
+              reasoning: {
+                efforts: [
+                  { id: 'off', name: 'Off' },
+                  { id: 'low', name: 'Low' },
+                  { id: 'high', name: 'High' },
+                  { id: 'max', name: 'Max' },
+                ],
+                defaultEffort: 'high',
+              },
+            }],
+          },
+          {
+            id: 'openai',
+            name: 'OpenAI',
+            models: [{ id: 'gpt-4o', name: 'GPT-4o' }],
+          },
+        ],
+        failures: [],
+      },
+    },
+  });
+
+  const panel = env.panel();
+  panel.render();
+  await settle();
+  let tree = panel.render();
+  findById(tree, 'fsx-workspace')[0].props.onChange({ target: { value: '/repo/a' } });
+  tree = panel.render();
+  tree = panel.render();
+
+  const memberEffort = findById(tree, 'fsx-memberEffort')[0];
+  assert.equal(memberEffort.props.disabled, false, '策略白名单启用时仍必须启用支持思考强度模型的 effort 下拉');
+  assert.deepEqual(optionValues(memberEffort), ['', 'off', 'low', 'high', 'max']);
+
+  findById(tree, 'fsx-memberEffort')[0].props.onChange({ target: { value: 'max' } });
+  tree = panel.render();
+  findById(tree, 'fsx-save')[0].props.onClick();
+  await settle();
+
+  assert.equal(env.mutations.length, 1);
+  assert.deepEqual(
+    plain(env.mutations[0].operations).find((op) => op.path[0] === 'workspaces').value['/repo/a'].member,
+    { provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'max' },
+  );
 });

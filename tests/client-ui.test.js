@@ -192,6 +192,7 @@ test('module.exports.__test 暴露纯逻辑给 Node 调用', () => {
   assert.equal(plugin.name, PANEL_ID);
   assert.deepEqual(plugin.inject, ['slots', 'configForms', 'layout', 'workspaces', 'sessions', 'remote', 'remote.session']);
   for (const name of [
+    'buildEffortOptions',
     'buildModelOptions',
     'buildDraft',
     'buildSaveOperations',
@@ -423,20 +424,27 @@ test('workflow 纯函数：workspace key、会话反查、草稿与成对校验'
   assert.equal(__test.workspaceBySession(undefined, 's1'), null);
 
   const workspaces = {
-    '/one': { member: { provider: 'a', model: 'm' }, subagent: { provider: '', model: '' }, reviewer: { provider: 'r', model: 'rm' } },
+    '/one': {
+      member: { provider: 'a', model: 'm', reasoningEffort: 'high' },
+      subagent: { provider: '', model: '' },
+      reviewer: { provider: 'r', model: 'rm' },
+    },
     '/two': { member: { provider: 'x', model: 'y' } },
   };
   assert.deepEqual(__test.buildDraft(workspaces, '/one'), {
-    memberProvider: 'a', memberModel: 'm', subagentProvider: '', subagentModel: '',
-    reviewerProvider: 'r', reviewerModel: 'rm',
-  }, 'draft 必须同时带出成员 / 子代理 / 审查三组路由');
+    memberProvider: 'a', memberModel: 'm', memberEffort: 'high',
+    subagentProvider: '', subagentModel: '', subagentEffort: '',
+    reviewerProvider: 'r', reviewerModel: 'rm', reviewerEffort: '',
+  }, 'draft 必须同时带出成员 / 子代理 / 审查三组路由及各自 reasoningEffort');
   assert.deepEqual(__test.buildDraft(workspaces, '/two'), {
-    memberProvider: 'x', memberModel: 'y', subagentProvider: '', subagentModel: '',
-    reviewerProvider: '', reviewerModel: '',
+    memberProvider: 'x', memberModel: 'y', memberEffort: '',
+    subagentProvider: '', subagentModel: '', subagentEffort: '',
+    reviewerProvider: '', reviewerModel: '', reviewerEffort: '',
   }, '条目缺 reviewer 时必须归一成空串，不得留 undefined');
   assert.deepEqual(__test.buildDraft(workspaces, 'missing'), {
-    memberProvider: '', memberModel: '', subagentProvider: '', subagentModel: '',
-    reviewerProvider: '', reviewerModel: '',
+    memberProvider: '', memberModel: '', memberEffort: '',
+    subagentProvider: '', subagentModel: '', subagentEffort: '',
+    reviewerProvider: '', reviewerModel: '', reviewerEffort: '',
   }, '未配置的键必须得到全空 draft');
 
   assert.equal(__test.draftIsValid({ memberProvider: '', memberModel: '', subagentProvider: '', subagentModel: '', reviewerProvider: '', reviewerModel: '' }), true);
@@ -535,8 +543,9 @@ test('save 使用 form.mutate(operations, fresh.revision) 做 revision 围栏', 
 });
 
 test('三张路由卡：审查代码模型卡的控件、继承提示与卡片描述齐备', () => {
-  assert.match(CODE, /function renderRouteCard\(title, description, options, inheritedRoute, providerField, modelField, emptyHint\)/,
-    'renderRouteCard 必须支持可选 emptyHint，缺省仍是「留空则继承全局默认路由」');
+  assert.match(CODE, /function renderRouteCard\(title, description, options, inheritedRoute, providerField, modelField, effortField, emptyHint\)/,
+    'renderRouteCard 必须支持 effortField 与可选 emptyHint，缺省仍是「留空则继承全局默认路由」');
+  assert.match(CODE, /renderSelect\('fsx-' \+ effortField, '思考强度'/, '每张路由卡必须渲染思考强度下拉');
   assert.match(CODE, /'留空则继承全局默认路由'/, '成员 / 子代理卡的缺省提示不得丢');
   assert.match(CODE, /'留空则回退到成员 \/ 子代理路由'/,
     '审查卡的回退说明必须点名「成员 / 子代理路由」，沿用「继承全局默认」会把用户指向错的旋钮');
@@ -799,4 +808,214 @@ test('enumerableWorkspaceKeys：按枚举顺序去重、path 优先 workspaceId 
   ]), ['/b', '/a', '7', 'w9'], '顺序必须跟随枚举、重复键只留一次、坏条目只跳过不产出 undefined 键');
   assert.deepEqual(__test.enumerableWorkspaceKeys(undefined), [], '非数组必须安全返回空表');
   assert.deepEqual(__test.enumerableWorkspaceKeys([]), []);
+});
+
+test('buildModelOptions：无论 catalog、policy 白名单还是 current 兜底，都从 catalog.groups 关联 reasoning 元数据', () => {
+  const { __test } = loadPlugin();
+  const groups = [
+    {
+      id: 'deepseek',
+      name: 'DeepSeek',
+      models: [{
+        id: 'deepseek-reasoner',
+        name: 'DeepSeek Reasoner',
+        reasoning: {
+          efforts: [
+            { id: 'off', name: '关闭', description: '不启用推理' },
+            { id: 'low', name: 'Low', description: '轻量推理' },
+            { id: 'high', name: 'High', description: '深度推理' },
+            { id: 'max', name: 'Max', description: '极限推理' },
+          ],
+          defaultEffort: 'high',
+        },
+      }],
+    },
+    {
+      id: 'openai',
+      name: 'OpenAI',
+      models: [{ id: 'gpt-4o', name: 'GPT-4o' }],
+    },
+  ];
+
+  const catalogMode = __test.buildModelOptions({
+    policy: { status: 'ready', value: { enabled: false, allowedModels: [] } },
+    catalog: { status: 'ready', groups },
+  });
+  const ds = catalogMode.providers.find((g) => g.provider === 'deepseek').models[0];
+  assert.equal(ds.reasoning.defaultEffort, 'high');
+  assert.deepEqual(ds.reasoning.efforts.map((e) => e.id), ['off', 'low', 'high', 'max']);
+  const gpt = catalogMode.providers.find((g) => g.provider === 'openai').models[0];
+  assert.equal(gpt.reasoning, undefined);
+
+  const policyMode = __test.buildModelOptions({
+    policy: {
+      status: 'ready',
+      value: {
+        enabled: true,
+        allowedModels: [{ provider: 'deepseek', model: 'deepseek-reasoner' }],
+      },
+    },
+    catalog: { status: 'ready', groups },
+    current: { provider: 'openai', model: 'gpt-4o' },
+  });
+  assert.equal(policyMode.source, 'allowed');
+  const policyDs = policyMode.providers.find((g) => g.provider === 'deepseek').models[0];
+  assert.equal(policyDs.reasoning.defaultEffort, 'high');
+  assert.equal(policyDs.reasoning.efforts.length, 4);
+  const policyFallback = policyMode.providers.find((g) => g.provider === 'openai').models[0];
+  assert.equal(policyFallback.reasoning, undefined);
+});
+
+test('buildEffortOptions：覆盖未选模型、不同模型菜单、不支持模型、目录未就绪与历史残留值兜底', () => {
+  const { __test } = loadPlugin();
+  const groups = [
+    {
+      id: 'deepseek',
+      name: 'DeepSeek',
+      models: [{
+        id: 'deepseek-reasoner',
+        name: 'DeepSeek Reasoner',
+        reasoning: {
+          efforts: [
+            { id: 'off', name: 'Off' },
+            { id: 'low', name: 'Low', description: '快速思考' },
+            { id: 'high', name: 'High', description: '默认深度' },
+            { id: 'max', name: 'Max' },
+          ],
+          defaultEffort: 'high',
+        },
+      }],
+    },
+    {
+      id: 'anthropic',
+      name: 'Anthropic',
+      models: [
+        {
+          id: 'claude-sonnet-4-5',
+          name: 'Claude Sonnet 4.5',
+          reasoning: {
+            efforts: [
+              { id: 'off', name: 'Off' },
+              { id: 'minimal', name: 'Minimal' },
+              { id: 'low', name: 'Low' },
+              { id: 'medium', name: 'Medium' },
+              { id: 'high', name: 'High' },
+            ],
+          },
+        },
+        {
+          id: 'claude-opus-5-5',
+          name: 'Claude Opus 5.5',
+          reasoning: {
+            efforts: [
+              { id: 'low', name: 'Low' },
+              { id: 'medium', name: 'Medium' },
+              { id: 'high', name: 'High' },
+              { id: 'xhigh', name: 'XHigh' },
+              { id: 'max', name: 'Max' },
+            ],
+          },
+        },
+      ],
+    },
+    {
+      id: 'openai',
+      name: 'OpenAI',
+      models: [{ id: 'gpt-4o', name: 'GPT-4o' }],
+    },
+  ];
+  const options = __test.buildModelOptions({
+    policy: { status: 'ready', value: { enabled: false, allowedModels: [] } },
+    catalog: { status: 'ready', groups },
+    current: { provider: 'legacy', model: 'legacy-m' },
+  });
+
+  // 1. 未选模型
+  const unselected = __test.buildEffortOptions(options, '', '', '', 'ready');
+  assert.equal(unselected.supported, false);
+  assert.equal(unselected.disabled, true);
+  assert.deepEqual(unselected.options, [{ value: '', label: '请先选择模型' }]);
+
+  // 2. DeepSeek 4 档 + defaultEffort='high'
+  const ds = __test.buildEffortOptions(options, 'deepseek', 'deepseek-reasoner', '', 'ready');
+  assert.equal(ds.supported, true);
+  assert.equal(ds.disabled, false);
+  assert.equal(ds.options[0].value, '');
+  assert.equal(ds.options[0].label, '模型默认（High）');
+  assert.deepEqual(ds.options.slice(1).map((o) => o.value), ['off', 'low', 'high', 'max']);
+  assert.equal(ds.options[2].description, '快速思考');
+
+  // 3. Claude Sonnet 4.5（无 defaultEffort）
+  const sonnet = __test.buildEffortOptions(options, 'anthropic', 'claude-sonnet-4-5', 'medium', 'ready');
+  assert.equal(sonnet.supported, true);
+  assert.equal(sonnet.disabled, false);
+  assert.deepEqual(sonnet.options[0], { value: '', label: '模型默认' });
+  assert.deepEqual(sonnet.options.slice(1).map((o) => o.value), ['off', 'minimal', 'low', 'medium', 'high']);
+
+  // 4. Claude Opus 5.5 携带已保存但不属于其 efforts 的旧值 minimal
+  const opusLegacy = __test.buildEffortOptions(options, 'anthropic', 'claude-opus-5-5', 'minimal', 'ready');
+  assert.equal(opusLegacy.supported, true);
+  assert.equal(opusLegacy.disabled, false);
+  assert.deepEqual(opusLegacy.options[opusLegacy.options.length - 1], { value: 'minimal', label: 'minimal（当前配置）' });
+
+  // 5. 不支持思考强度的模型（gpt-4o）
+  const unsupportedClean = __test.buildEffortOptions(options, 'openai', 'gpt-4o', '', 'ready');
+  assert.equal(unsupportedClean.supported, false);
+  assert.equal(unsupportedClean.disabled, true);
+  assert.deepEqual(unsupportedClean.options, [{ value: '', label: '不支持思考强度' }]);
+
+  const unsupportedDirty = __test.buildEffortOptions(options, 'openai', 'gpt-4o', 'high', 'ready');
+  assert.equal(unsupportedDirty.supported, false);
+  assert.equal(unsupportedDirty.disabled, false);
+  assert.deepEqual(unsupportedDirty.options, [
+    { value: '', label: '不支持思考强度（清除）' },
+    { value: 'high', label: 'high（当前配置，模型不支持）' },
+  ]);
+
+  // 6. 目录未就绪或模型仅在兜底中不在目录里
+  const fallbackOnlyClean = __test.buildEffortOptions(options, 'legacy', 'legacy-m', '', 'ready');
+  assert.equal(fallbackOnlyClean.supported, false);
+  assert.equal(fallbackOnlyClean.disabled, true);
+  assert.deepEqual(fallbackOnlyClean.options, [{ value: '', label: '模型默认' }]);
+
+  const loadingClean = __test.buildEffortOptions(options, 'legacy', 'legacy-m', '', 'loading');
+  assert.equal(loadingClean.disabled, true);
+  assert.deepEqual(loadingClean.options, [{ value: '', label: '加载模型目录中…' }]);
+
+  const errorDirty = __test.buildEffortOptions(options, 'legacy', 'legacy-m', 'max', 'error');
+  assert.equal(errorDirty.supported, false);
+  assert.equal(errorDirty.disabled, false);
+  assert.deepEqual(errorDirty.options, [
+    { value: '', label: '模型默认' },
+    { value: 'max', label: 'max（当前配置）' },
+  ]);
+});
+
+test('routeOf / routeText / buildWorkspacesMutation：正确写入、展示与清除 reasoningEffort', () => {
+  const { __test } = loadPlugin();
+  assert.deepEqual(__test.routeOf({ provider: 'dp', model: 'm1', reasoningEffort: 'high' }),
+    { provider: 'dp', model: 'm1', reasoningEffort: 'high' });
+  assert.deepEqual(__test.routeOf({ provider: 'dp', model: 'm1', reasoningEffort: '' }),
+    { provider: 'dp', model: 'm1' });
+  assert.deepEqual(__test.routeOf({ provider: '', model: '', reasoningEffort: 'high' }),
+    { provider: '', model: '' });
+  assert.equal(__test.routeText({ provider: 'dp', model: 'm1', reasoningEffort: 'max' }), 'dp / m1 (max)');
+  assert.equal(__test.routeText({ provider: 'dp', model: 'm1' }), 'dp / m1');
+
+  const current = {
+    '/a': {
+      member: { provider: 'dp', model: 'm1', reasoningEffort: 'high' },
+      subagent: { provider: 'dp', model: 'm2', reasoningEffort: 'low' },
+      reviewer: { provider: 'dp', model: 'm3', reasoningEffort: 'max' },
+    },
+  };
+  const mutated = __test.buildWorkspacesMutation(current, '/a', {
+    memberProvider: 'dp', memberModel: 'm1', memberEffort: '',
+    subagentProvider: 'dp', subagentModel: 'm2', subagentEffort: 'xhigh',
+    reviewerProvider: '', reviewerModel: '', reviewerEffort: '',
+  });
+  assert.deepEqual(mutated['/a'].member, { provider: 'dp', model: 'm1' });
+  assert.equal('reasoningEffort' in mutated['/a'].member, false, '切回模型默认时必须清除 reasoningEffort 键');
+  assert.deepEqual(mutated['/a'].subagent, { provider: 'dp', model: 'm2', reasoningEffort: 'xhigh' });
+  assert.deepEqual(mutated['/a'].reviewer, { provider: '', model: '' });
 });

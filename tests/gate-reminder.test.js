@@ -7,8 +7,9 @@
  *    + 执行工具 run_code / terminal_open / terminal_read / terminal_send / terminal_signal，
  *    task-4 / task-8 / task-11）：
  *    判据命中同样只提醒、不拦截——提醒点名工具与出路 team_task_create / subagent，next 恰好一次；
- *    同一段（同一 turn 内、同一条真人消息之后）同阶段只提醒一次（去重令牌 = 最后一个 turn/start 的下标 + 阶段：pre-dispatch / post-dispatch + 本轮真人消息条数 N），
-    派发前 / 派发后互不吞噬，每段上限 2 条；用户插话后 N 变化 → 该段重新计数；新的 turn/start 之后重新提醒一次。
+ *    计数键 = 阶段（pre-dispatch / post-dispatch）+ 最后一个 turn/start 的下标 + 本轮真人消息条数 N：
+ *    每段（每条真人消息之后）每阶段独立计数，第 1 次命中立即提醒，之后每累计 3 次（1、4、7…）再提醒一次；
+ *    用户插话后 N 变化或新的 turn/start → 键变化 → 从第 1 次重新计数；派发后 read / grep / glob 豁免且不计数。
  *    Lead 提示词必须预先告知这套「提醒 + 放行」口径。
  *  - 提醒：调用方 Agent 的 inject 恰好收到 1 条 notice（source.form === 'notice'），正文以 [team-gate] 开头、
  *    点名被劝阻的工具，并给出正确做法（委派 / spawn 新成员 / 先登记任务 / 先处理已有结果）。
@@ -39,18 +40,22 @@ const TEAM_TOOL_NAMES = [
 const TOOL_SET = { id: 'test-tool-set' }
 
 /** 真实 ctx 的最小形状（与 tests/mode-flat.test.js 同一套夹具）。 */
-function createHost({ agentTeams } = {}) {
+function createHost({ agentTeams, withToolsRegister = true } = {}) {
   const sections = []
   const registered = []
+  const registeredTools = []
   const warnings = []
   const onCalls = []
+  const toolsService = { definitions: () => TEAM_TOOL_NAMES.map((name) => ({ name })) }
+  // withToolsRegister=false 模拟 tools 服务没有 register 方法的降级夹具（self_work_intent 静默降级场景）。
+  if (withToolsRegister) toolsService.register = (definition) => { registeredTools.push(definition) }
   const ctx = {
     logger: { warn: (message) => { warnings.push(message) } },
     get: (service) => (
       service === 'systemPrompt' ? { section: (definition) => { sections.push(definition) } }
         : service === 'commands' ? { register: (definition) => { registered.push(definition) } }
           : service === 'agentTeams' ? agentTeams
-            : service === 'tools' ? { definitions: () => TEAM_TOOL_NAMES.map((name) => ({ name })) }
+            : service === 'tools' ? toolsService
               : undefined
     ),
     on: (...args) => { onCalls.push(args) },
@@ -64,7 +69,7 @@ function createHost({ agentTeams } = {}) {
       logger: ctx.logger,
     }),
   }
-  return { ctx, warnings, onCalls, sections, registered }
+  return { ctx, warnings, onCalls, sections, registered, registeredTools }
 }
 
 const runEvent = (args) => ({ type: 'command/run', data: { name: COMMAND_NAME, args } })
@@ -305,7 +310,36 @@ test('flat 模式提示词：Lead 段要求「拆小任务 + 单轮并行 subage
   assert.doesNotMatch(nestedText, /flat 模式/, 'nested 成员段不得出现 flat 口径')
 })
 
-test('门禁口径：Lead 段必须预先告知「取证 + 实现 + 执行」会收到按轮次刷新的提醒并照常执行，成员段同为「放行 + 提醒」', () => {
+test('Lead 段提示词：【先判断】有序决策流程（调研/排查/对比/评估类必须派发 subagents；非调研类可先做最小范围编排调研；仅第 ② 步得出需要时才可 self_work_intent，调研类任务不得调用）', () => {
+  const host = createHost({ agentTeams: { tryMembership: (agent) => agent?.membership ?? undefined } })
+  apply(host.ctx, { mode: 'flat' })
+  const leadText = sectionText(host, agentOf({ id: 'prompt-judge-lead', events: [runEvent('on')] }))
+  // 决策流程骨架：【先判断】 + 有序步骤（至少 ①②③ 三步结构）。
+  assert.match(leadText, /【先判断/, `Lead 段必须含【先判断】有序决策流程，实际：${leadText}`)
+  for (const step of ['①', '②', '③']) {
+    assert.ok(leadText.includes(step), `Lead 段决策流程必须含步骤序号「${step}」（至少三步结构），实际：${leadText}`)
+  }
+  // 决策要素：调研类任务点名、非调研类最小范围编排调研。
+  for (const keyword of ['调研', '对比', '评估', '编排', '最小范围']) {
+    assert.ok(leadText.includes(keyword), `Lead 段决策流程必须含「${keyword}」，实际：${leadText}`)
+  }
+  assert.match(leadText, /subagents?/, `Lead 段决策流程必须点名委派出路 subagents，实际：${leadText}`)
+  // register 可用（本夹具提供 tools.register）→ optOutReady=true：self_work_intent + 调研类任务不得调用。
+  assert.match(leadText, /self_work_intent/, `register 可用时 Lead 段必须告知 self_work_intent，实际：${leadText}`)
+  assert.ok(
+    /调研类任务[\s\S]{0,200}不得调用/.test(leadText) || /不得调用[\s\S]{0,200}self_work_intent/.test(leadText),
+    `register 可用时 Lead 段必须说明调研类任务不得调用 self_work_intent，实际：${leadText}`,
+  )
+  // 降级夹具（withToolsRegister=false）：仍不点名 self_work_intent（既有口径保留），但决策流程与工具注册无关、必须存在。
+  const degradeHost = createHost({ agentTeams: { tryMembership: (agent) => agent?.membership ?? undefined }, withToolsRegister: false })
+  apply(degradeHost.ctx, { mode: 'flat' })
+  assert.equal(degradeHost.sections.length, 1, '降级夹具也必须恰好注册一个 systemPrompt section')
+  const degradeText = degradeHost.sections[0].text({ agent: agentOf({ id: 'prompt-judge-degrade', events: [runEvent('on')] }), toolSet: TOOL_SET })
+  assert.doesNotMatch(degradeText, /self_work_intent/, `register 缺失时 Lead 段不得点名 self_work_intent，实际：${degradeText}`)
+  assert.match(degradeText, /【先判断/, `降级夹具的【先判断】决策流程必须存在（计数与文案流程与工具注册无关），实际：${degradeText}`)
+})
+
+test('门禁口径：Lead 段必须预先告知「取证 + 实现 + 执行」会收到按段计数重提醒（每累计 3 次）并照常执行，成员段同为「放行 + 提醒」', () => {
   const host = createHost({ agentTeams: { tryMembership: (agent) => agent?.membership ?? undefined } })
   apply(host.ctx, { mode: 'flat' })
   const leadText = sectionText(host, agentOf({ id: 'wording-lead', events: [runEvent('on')] }))
@@ -318,7 +352,11 @@ test('门禁口径：Lead 段必须预先告知「取证 + 实现 + 执行」会
   assert.match(leadText, /\[team-gate\]/, `Lead 段必须给出提醒前缀 [team-gate]，实际：${leadText}`)
   assert.match(leadText, /提醒/, `Lead 段必须说明这些工具会收到提醒，实际：${leadText}`)
   assert.match(leadText, /工具照常执行/, `Lead 段必须说明工具照常执行（不是拒绝），实际：${leadText}`)
-  assert.match(leadText, /每轮/, `Lead 段必须说明提醒按轮次生效，实际：${leadText}`)
+  // 持续重提醒口径（2026-12-18 设计稿）：首次命中立即提醒，之后每累计 3 次再提醒一次；旧「每段上限两次」口径不得残留。
+  assert.match(leadText, /每累计 3 次/, `Lead 段必须说明重提醒周期（之后每累计 3 次受门禁调用会再提醒一次），实际：${leadText}`)
+  assert.doesNotMatch(leadText, /每段上限两次|各最多收到一条|派发前最多提醒一次|派发后最多提醒一次/, `Lead 段不得再出现旧「每段上限两次」口径，实际：${leadText}`)
+  // register 可用（本夹具提供 tools.register）→ 提示词必须告知 self_work_intent 关闭方式。
+  assert.match(leadText, /self_work_intent/, `register 可用时 Lead 段必须告知 self_work_intent 关闭方式，实际：${leadText}`)
   assert.match(leadText, /新一轮[\s\S]*再提醒一次/, `Lead 段必须说明新的用户消息开新一轮后会再提醒一次，实际：${leadText}`)
   assert.match(leadText, /team_task_create[\s\S]*subagent/, `Lead 段必须给出出路 team_task_create → 单轮内并行 subagent，实际：${leadText}`)
   // 反例（断言不是恒真）：Lead 段与成员段都不得宣称硬拒绝。
@@ -338,6 +376,15 @@ test('门禁口径：Lead 段必须预先告知「取证 + 实现 + 执行」会
     assert.ok(nestedLeadText.includes(category), `nested Lead 段必须同样声明「${category}」类工具，实际：${nestedLeadText}`)
   }
   assert.match(nestedLeadText, /mcp__\*/, `nested Lead 段必须同样声明 mcp__* 工具口径，实际：${nestedLeadText}`)
+  // 降级夹具：tools 服务没有 register 方法 → 静默降级（不新增任何 warn），提示词不点名 self_work_intent，
+  // 但重提醒周期口径不变（计数与工具注册无关）。
+  const degradeHost = createHost({ agentTeams: { tryMembership: (agent) => agent?.membership ?? undefined }, withToolsRegister: false })
+  apply(degradeHost.ctx, { mode: 'flat' })
+  assert.equal(degradeHost.sections.length, 1, '降级夹具也必须恰好注册一个 systemPrompt section')
+  const degradeText = degradeHost.sections[0].text({ agent: agentOf({ id: 'wording-degrade', events: [runEvent('on')] }), toolSet: TOOL_SET })
+  assert.doesNotMatch(degradeText, /self_work_intent/, `register 缺失时 Lead 段不得点名 self_work_intent，实际：${degradeText}`)
+  assert.match(degradeText, /每累计 3 次/, `register 缺失不影响重提醒周期口径，实际：${degradeText}`)
+  assert.deepEqual(degradeHost.warnings, [], `register 缺失必须静默降级，不得新增任何 warn，实际：${JSON.stringify(degradeHost.warnings)}`)
 })
 
 test('软门禁提醒正文（成员侧 flat，工具已执行）：不得沿用硬拒绝口径', () => {

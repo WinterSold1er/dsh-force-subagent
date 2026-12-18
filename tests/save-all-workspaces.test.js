@@ -1278,3 +1278,87 @@ test('禁用原因必须在页面文本里读得到：两个按钮一起禁用�
   assertNoCrossButtonGuidance(tree);
   assertNoCrossButtonGuidance(blockedTree);
 });
+
+test('saveAll 广播：正确写入非空 reasoningEffort，并在切回模型默认时清除旧工作区的 reasoningEffort', async () => {
+  const catalogWithEfforts = {
+    ok: true,
+    value: {
+      groups: [
+        {
+          id: 'dp',
+          name: 'DeepSeek',
+          models: [
+            {
+              id: 'm1',
+              name: 'M1',
+              reasoning: {
+                efforts: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }, { id: 'max', name: 'Max' }],
+                defaultEffort: 'high',
+              },
+            },
+            {
+              id: 'm2',
+              name: 'M2',
+              reasoning: {
+                efforts: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }],
+              },
+            },
+          ],
+        },
+      ],
+      failures: [],
+    },
+  };
+
+  const env = makeEnv({
+    config: {
+      value: {
+        enabled: true,
+        mode: 'nested',
+        workspaces: {
+          '/repo/a': {
+            member: { provider: 'dp', model: 'm1', reasoningEffort: 'max' },
+            subagent: { provider: 'dp', model: 'm2', reasoningEffort: 'high' },
+            reviewer: { provider: 'dp', model: 'm1', reasoningEffort: 'low' },
+          },
+          '/repo/b': {
+            member: { provider: 'dp', model: 'm1', reasoningEffort: 'low' },
+            subagent: { provider: 'dp', model: 'm2', reasoningEffort: 'high' },
+            reviewer: { provider: 'dp', model: 'm1', reasoningEffort: 'max' },
+            keepFlag: true,
+          },
+        },
+      },
+      revision: 80,
+    },
+    policy: NO_POLICY,
+    workspaces: [
+      { path: '/repo/a', title: '仓库 A', sessionIds: ['s1'] },
+      { path: '/repo/b', title: '仓库 B' },
+    ],
+    catalog: catalogWithEfforts,
+  });
+
+  const opened = await openPanel(env, '/repo/a');
+  const panel = opened.panel;
+  let tree = opened.tree;
+
+  // subagent 切回 ''（模型默认），member 保持 'max'，reviewer 改为 'high'
+  findById(tree, 'fsx-subagentEffort')[0].props.onChange({ target: { value: '' } });
+  findById(tree, 'fsx-reviewerEffort')[0].props.onChange({ target: { value: 'high' } });
+  tree = panel.render();
+
+  saveAllButton(tree).props.onClick();
+  await settle();
+
+  assert.equal(env.mutations.length, 1);
+  const savedWorkspaces = opOf(env.mutations[0].operations, 'workspaces');
+  for (const key of ['/repo/a', '/repo/b']) {
+    assert.deepEqual(savedWorkspaces[key].member, { provider: 'dp', model: 'm1', reasoningEffort: 'max' });
+    assert.deepEqual(savedWorkspaces[key].subagent, { provider: 'dp', model: 'm2' });
+    assert.equal('reasoningEffort' in savedWorkspaces[key].subagent, false,
+      key + ' 的 subagent 切回模型默认后必须清除 reasoningEffort 键');
+    assert.deepEqual(savedWorkspaces[key].reviewer, { provider: 'dp', model: 'm1', reasoningEffort: 'high' });
+  }
+  assert.equal(savedWorkspaces['/repo/b'].keepFlag, true, '广播必须保留目标工作区的其它字段');
+});

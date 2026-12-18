@@ -15,6 +15,19 @@ description: "Use when acting as Team Lead in `agent-team` or orchestrating mult
 - 当接收到用户需求，准备着手拆解、调度并执行任务时。
 - 当有任务产出或遇到 bug 需要修复，Lead 产生“顺手自己改了”的冲动时。
 
+## 任务分诊原则（开发流 / 排查流）
+
+Lead 在拆解任务前必须先做一次**任务分诊**：把任务分成「开发流」与「排查流」两类（实现任务开工前的勘察 / 摸底单独归「开发流前置」处理，不是排查流），两类的成员角色、命名规范与模型路由不同。**排查流内部再按「子代理是否动手」二分**：纯「瞪眼」分析型任务（只读代码 / 看 diff / 纯推理，不跑命令、不复现、不改文件）走审查代码模型；实操型任务（跑命令、复现、抓日志、跑测试、连服务调试、改代码）走默认成员 / 子代理模型。判断粒度必须从「团队主任务」下沉到「每个子代理自己的任务是否动手」。
+
+1. **常规开发任务**：Workers 负责实现与测试 + `reviewer` 负责把关。Lead 批量 `subagent` 拉起 `backend` / `frontend` 等实现型成员（命名不得为 `reviewer` 家族），再拉一个 `name: "reviewer"` 的审查员对产出进行对抗把关。
+2. **以找问题为主旨的排查 / 诊断 / 只读审计任务**（本团队的主要任务就是找问题、排查 bug、根因定位、审计或诊断，而非实现任务开工前的勘察 / 摸底）：
+   - **按「子代理是否动手」二分命名与路由**：
+     - **纯分析型子代理**（只读代码 / 看 diff / 纯推理找问题，不跑命令、不复现、不改文件）：命名为 `reviewer` 家族（如 `name: "reviewer"`、`"reviewer-1"`、`"reviewer-2"`、`"audit-reviewer"`），由 `dsh-force-subagent` 按名路由到「审查代码模型」（`REVIEWER_NAME_RE` 覆盖 `reviewer` / `reviewer-1` / `*-reviewer` 等命名），只做只读取证（定位、核查、证据固化）。
+     - **实操型子代理**（要跑命令、复现、抓日志 / 读运行时输出、跑测试、连服务调试、改代码）：用普通命名（`worker-1`、`debugger`、`investigator` 等），走默认成员 / 子代理模型路由——这是正确口径而非「路由丢失」。**严禁**给实操型子代理命名 `reviewer` 家族，实操被错送审查模型即违背「实操走默认模型」。
+   - **取证纪律**：纯分析型子代理不跑命令、不复现、不改代码；实操型子代理可以跑命令、复现、抓日志，但发现问题以报告 / 建议形式交回 Lead，不擅自修改业务代码——由 Lead 决定是否另派开发成员修复。
+   - 多子排查任务按模块 / 检查维度 / 范围（`read_scopes`）互斥拆分：纯分析型子代理命名 `reviewer` 家族，实操型子代理用普通命名（`debugger` / `investigator` / `worker-*`）——两套命名各走各的路由，不得整支队伍统一命名 `reviewer`。
+3. **实现任务的开工前勘察 / 摸底**（先摸清代码结构、定位相关文件、理解现有实现）：不属于排查流，保持预设成员 / 子代理模型，**严禁**给勘察命名 reviewer。
+
 ## 职责边界划分（DOs vs DON'Ts）
 
 ### ✅ Team Lead 专属职责（Lead 应该做的事）
@@ -47,20 +60,38 @@ description: "Use when acting as Team Lead in `agent-team` or orchestrating mult
 [用户需求下达]
        │
        ▼
- [Lead: 架构设计 + 拆解 Task Board (设定 write_scopes / blocked_by)]
+ [Lead: 任务分诊（开发流 / 勘察 / 主旨=找问题的排查流）]
        │
-       ▼
- [Lead: 批量 `subagent` 拉起多个 Worker (例如 backend, frontend) + Reviewer (`name: "reviewer"`)]
+       ├─► 【常规开发流】架构设计 + 拆解 Task Board (write_scopes / blocked_by)
+       │                       │
+       │                       ▼
+       │              批量 `subagent` 拉起 Worker (例如 backend, frontend) + Reviewer (`name: "reviewer"`)
        │
+       ├─► 【勘察（实现任务前置，非排查流）】先摸清代码结构 / 定位相关文件 / 理解现有实现——保持预设成员 / 子代理模型，不得命名 reviewer
+       │                       │
+       │                       ▼
+       │              勘察完成后按正式任务（常规开发流或找问题主旨任务）继续调度
+       │
+       └─► 【排查流（主旨=找问题）】按模块 / 检查维度 / 范围互斥拆解排查子任务
+                                │
+                                ▼
+                    按「子代理是否动手」二分
+                                │
+                     ├─► 纯「瞪眼」分析型（只读代码 / 看 diff / 纯推理，不跑命令、不复现、不改文件）
+                     │        └─► 批量 `subagent` 拉起 `reviewer` 家族 (`name: "reviewer"` / `"reviewer-1"` / `"audit-reviewer"`) → 审查代码模型，只读取证
+                     │
+                     └─► 实操型（跑命令 / 复现 / 抓日志 / 跑测试 / 连服务调试 / 改代码）
+                              └─► 批量 `subagent` 拉起普通命名 (`worker-1` / `debugger` / `investigator` 等) → 默认成员 / 子代理模型
        ▼
  [Lead: 仅调用 wait_agent 挂起监听] ◄───┐
        │                                  │
        ▼ (成员完成或状态变更被唤醒)         │
  [Lead: 检查 todo_write 看板与 list_agents 状态]       │
        │                                  │
-       ├─► 存在未分配就绪任务 ──► 指派空闲 Worker ──┤
+       ├─► 存在未分配就绪任务 ──► 指派空闲成员 ──┤
        ├─► 审查未通过 (REJECT) ─► 驳回给原 Worker 修复 ─┤
-       └─► 所有任务均已 APPROVE 且完成 ──► Lead 进行最终集成验收与汇报
+       ├─► 排查结论汇总 ─► 核对证据、固化结论（纯分析型只读取证；实操型可跑命令 / 复现 / 抓日志，但都不擅自改业务代码） ─┤
+       └─► 所有任务均已 APPROVE 或排查结论固化完成 ──► Lead 进行最终集成验收与汇报
 ```
 
 ## 常见反模式与即时修正
@@ -70,3 +101,6 @@ description: "Use when acting as Team Lead in `agent-team` or orchestrating mult
 | **“顺手修改”**：看到一个报错或小 bug，Lead 自己拿 `edit` 改了 | 打乱 Worker 的代码上下文与 Git 状态，破坏团队协作契约 | 把错误日志打包发送给该文件的拥有者 Worker，让其负责修复 |
 | **“假装组队”**：创建了成员但迟迟不发任务，Lead 自己写完全部代码 | 团队并发优势归零，浪费 token 与系统资源 | 拆完任务后立即把每个子任务分配出去，Lead 立即调用 `wait_agent` 退出微观编码 |
 | **“代码代劳”**：Reviewer 打回后，Lead 嫌 Worker 慢，自己帮 Worker 把缺陷修了 | 剥夺了模块所有者的上下文连续性，引发并发写入冲突 | 坚决把 `REJECT` 意见投递给原 Worker，只做进度催办和轮次控制 |
+| **“纯分析型任务上非 reviewer 命名”**：子代理的任务是纯「瞪眼」分析（只读代码 / 看 diff / 纯推理找问题，不跑命令、不复现、不改文件），却派 `worker` / `investigator` / `debugger` 这样的普通命名 | 纯分析型子代理没走审查代码模型，排查取证质量与一致性下降 | 纯分析型子代理命名为 `reviewer` 家族（`reviewer` / `reviewer-1` / `reviewer-2` / `audit-reviewer`），只读取证、不跑命令、不复现 |
+| **“实操型排查也命名 reviewer”**：要跑命令、复现、抓日志、跑测试的子代理也命名 `reviewer` 家族 | 实操被错送审查模型，违背「实操走默认模型」 | 实操型用 `debugger` / `investigator` / `worker-*` 普通命名，走默认成员 / 子代理模型 |
+| “开工勘察命名 reviewer” | 实现任务第一步摸底也被送进审查代码模型，排查流判据被滥用 | 开工勘察保持 subagent / member 模型；只有主旨是找问题、且纯「瞪眼」分析的子代理才命名 reviewer |

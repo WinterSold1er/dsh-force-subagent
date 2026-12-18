@@ -51,7 +51,7 @@ function hostCommandRun(rawInput, { seq = 1, omitArgs = false, time = '2026-10-3
  * 最小 fake ctx：同时提供属性、get() 与 inject() 三条服务访问路径。
  * `gets` 记录 apply 期间所有 `ctx.get(name)` 调用，用于校验模块级 inject 依赖声明。
  */
-function harness() {
+function harness({ settings } = {}) {
   const commands = []
   const sections = []
   const listeners = []
@@ -70,6 +70,7 @@ function harness() {
       },
     },
   }
+  if (settings !== undefined) services.settings = settings
   const ctx = {
     commands: services.commands,
     systemPrompt: services.systemPrompt,
@@ -98,8 +99,8 @@ function harness() {
 }
 
 /** 执行真实 apply（兼容 sync/async）并断言命令与 section 各注册一次。 */
-async function boot() {
-  const h = harness()
+async function boot(options) {
+  const h = harness(options)
   await apply(h.ctx)
   assert.deepEqual(
     h.commands.map((definition) => definition.name),
@@ -423,4 +424,36 @@ test('T18 每次 invoke 都投递模型可见 notice：带 task 走 steer，其�
   assert.deepEqual(sent.inject.map((message) => message.source.summary), ['已开启强制委派', '已关闭强制委派'])
   assert.match(sent.inject[1].content[0].text, /不再强制委派/, 'off 的 notice 必须说明已关闭')
   assert.equal(prompt(h, agent.session), '', 'off 后 section 必须回到空串')
+})
+
+test('T19 nested：无 task 的 Lead section 含排查 / 找问题逐成员审查指引且严格单行', async () => {
+  const h = await boot()
+  const agent = agentOf(newSession())
+  await invokeCommand(h.commands[0], agent, '')
+  const text = prompt(h, agent.session)
+  assert.match(text, /排查/, 'Lead 提醒必须点明排查类工作')
+  assert.match(text, /找问题/, 'Lead 提醒必须点明找问题类工作')
+  assert.match(text, /瞪眼/, 'Lead 提醒必须以「瞪眼」限定：只有纯分析型子代理才命名 reviewer 走审查模型')
+  assert.match(text, /实操/, 'Lead 提醒必须点明实操型排查（跑命令 / 复现 / 抓日志 / 跑测试 / 改代码）')
+  assert.match(text, /普通命名/, 'Lead 提醒必须要求实操型子代理用普通命名')
+  assert.match(text, /预设成员|预设模型/, 'Lead 提醒必须要求实操型 / 勘察型走预设（默认）成员 / 子代理模型')
+  assert.match(text, /严禁把整支队伍统一命名 reviewer|统一命名 reviewer/, 'Lead 提醒必须严禁整队统一命名 reviewer')
+  assert.match(text, /reviewer/, 'Lead 提醒必须点名 reviewer')
+  assert.equal(text.split('\n').length, 1, 'nested 无 task 的 Lead section 必须严格单行（不得混入任务段或换行）')
+})
+
+test('T20 flat：mode=flat 的 Lead section 含排查 / 找问题逐成员审查指引', async () => {
+  const h = await boot({
+    settings: { describe: () => [{ ns: 'dsh-force-subagent', value: { mode: 'flat' } }] },
+  })
+  const agent = agentOf(newSession())
+  await invokeCommand(h.commands[0], agent, '')
+  const text = prompt(h, agent.session)
+  assert.match(text, /flat 模式/, 'flat 模式 Lead section 必须带 flat 模式标识')
+  assert.match(text, /排查/, 'flat 模式 Lead section 仍必须点明排查')
+  assert.match(text, /瞪眼/, 'flat 模式 Lead section 仍以「瞪眼」限定纯分析型才命名 reviewer')
+  assert.match(text, /实操/, 'flat 模式 Lead section 仍点明实操型排查走默认模型')
+  assert.match(text, /普通命名/, 'flat 模式 Lead section 仍要求实操型用普通命名')
+  assert.match(text, /预设成员|预设模型/, 'flat 模式 Lead section 仍要求实操型 / 勘察型走预设（默认）模型')
+  assert.match(text, /严禁把整支队伍统一命名 reviewer|统一命名 reviewer/, 'flat 模式 Lead section 仍严禁整队统一命名 reviewer')
 })

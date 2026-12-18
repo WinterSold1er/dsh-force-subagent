@@ -29,12 +29,19 @@ function createCommands() {
   }
 }
 
-function createHost({ systemPrompt = createSystemPrompt(), commands = createCommands(), agentTeams } = {}) {
+function createHost({ systemPrompt = createSystemPrompt(), commands = createCommands(), agentTeams, settings, tools } = {}) {
   const warnings = []
   const onCalls = []
   const ctx = {
     logger: { warn: (message) => warnings.push(message) },
-    get: (service) => (service === 'systemPrompt' ? systemPrompt : service === 'commands' ? commands : service === 'agentTeams' ? agentTeams : undefined),
+    get: (service) => (
+      service === 'systemPrompt' ? systemPrompt
+        : service === 'commands' ? commands
+          : service === 'agentTeams' ? agentTeams
+            : service === 'tools' ? tools
+              : service === 'settings' ? settings
+                : undefined
+    ),
     on: (...args) => {
       onCalls.push(args)
     },
@@ -48,7 +55,7 @@ function createHost({ systemPrompt = createSystemPrompt(), commands = createComm
       logger: ctx.logger,
     }),
   }
-  return { ctx, warnings, onCalls, systemPrompt, commands, agentTeams }
+  return { ctx, warnings, onCalls, systemPrompt, commands, agentTeams, settings, tools }
 }
 
 /**
@@ -476,4 +483,127 @@ test('成员会话：Lead 下达的 task 也出现在成员 section 文本里', 
   assert.match(text, /本会话任务/)
   assert.ok(text.includes('写一个解析器'), '成员必须看到 Lead 的任务原文')
   assert.doesNotMatch(text, /team_task_create/, '成员文本不得混入 Lead 指令')
+})
+
+// ── 排查 / 审查员指引（Lead / 成员 section + notice + 门禁提醒）───────────────────
+// 本组锁定逐成员审查路由的文案同源性：Lead / 成员 section、/using-agent-team <task> 的
+// notice、Lead 门禁提醒，都必须说清「只有纯"瞪眼"分析型（只读代码推理，不跑命令、不复现、
+// 不改文件）才命名 reviewer 走审查代码模型；要跑命令、复现、抓日志、跑测试、连服务调试或
+// 改代码的实操型排查，以及开工前勘察 / 摸底，一律用普通命名走预设（默认）成员 / 子代理模型，
+// 严禁整队统一命名 reviewer」，且 nested 无 task 的 Lead section 必须严格单行。
+
+const TOOL_SET_PROBE = Object.freeze({ step: 'test-force-subagent' })
+const PROBE_TOOL_NAMES = [
+  'subagent', 'subagent_fork', 'workflow',
+  'team_task_create', 'team_task_update', 'team_task_list', 'interrupt_agent',
+  'send_message', 'list_agents', 'wait_agent', 'todo_write',
+  'read', 'grep', 'glob', 'write', 'edit', 'bash',
+]
+const probeTools = () => ({ definitions: () => PROBE_TOOL_NAMES.map((name) => ({ name })) })
+
+test('Lead section（nested）：含排查 / 找问题逐成员审查指引（纯分析才 reviewer、实操走默认）；无 task 时必须严格单行', () => {
+  const host = createHost()
+  apply(host.ctx)
+  const text = textFor(host, { events: [runEvent('using-agent-team')] })
+  assert.match(text, /排查/, 'Lead 提醒必须点明排查类工作')
+  assert.match(text, /找问题/, 'Lead 提醒必须点明找问题类工作')
+  assert.match(text, /瞪眼/, 'Lead 提醒必须以「瞪眼」限定：只有纯分析型子代理才命名 reviewer 走审查模型')
+  assert.match(text, /实操/, 'Lead 提醒必须点明实操型排查（跑命令 / 复现 / 抓日志 / 跑测试 / 改代码）')
+  assert.match(text, /普通命名/, 'Lead 提醒必须要求实操型子代理用普通命名')
+  assert.match(text, /预设成员|预设模型/, 'Lead 提醒必须要求实操型 / 勘察型走预设（默认）成员 / 子代理模型')
+  assert.match(text, /严禁把整支队伍统一命名 reviewer|统一命名 reviewer/, 'Lead 提醒必须严禁整队统一命名 reviewer')
+  assert.match(text, /reviewer/, 'Lead 提醒必须点名 reviewer 命名')
+  assert.match(text, /勘察/, 'Lead 提醒必须写入勘察 / 摸底（A/B 边界）')
+  assert.match(text, /摸底/, 'Lead 提醒必须写入勘察 / 摸底（A/B 边界）')
+  assert.equal(text.split('\n').length, 1, 'nested 无 task 的 Lead section 必须严格单行（不得混入任务段或换行）')
+})
+
+test('Lead section（flat）：mode=flat 时仍含排查 / 找问题逐成员审查指引（纯分析才 reviewer、实操走默认）', () => {
+  const host = createHost({ settings: { describe: () => [{ ns: 'dsh-force-subagent', value: { mode: 'flat' } }] } });
+  apply(host.ctx)
+  const text = textFor(host, { events: [runEvent('using-agent-team')] })
+  assert.match(text, /[Ff]lat 模式|flat/, 'flat 模式 Lead section 必须带 flat 模式标识')
+  assert.match(text, /排查/, 'flat 模式 Lead section 仍必须点明排查')
+  assert.match(text, /瞪眼/, 'flat 模式 Lead section 仍以「瞪眼」限定纯分析型才命名 reviewer')
+  assert.match(text, /实操/, 'flat 模式 Lead section 仍点明实操型排查走默认模型')
+  assert.match(text, /普通命名/, 'flat 模式 Lead section 仍要求实操型用普通命名')
+  assert.match(text, /预设成员|预设模型/, 'flat 模式 Lead section 仍要求实操型 / 勘察型走预设（默认）模型')
+  assert.match(text, /严禁把整支队伍统一命名 reviewer|统一命名 reviewer/, 'flat 模式 Lead section 仍严禁整队统一命名 reviewer')
+  assert.match(text, /勘察/, 'flat 模式 Lead section 必须写入勘察 / 摸底（A/B 边界）')
+  assert.match(text, /摸底/, 'flat 模式 Lead section 必须写入勘察 / 摸底（A/B 边界）')
+})
+
+test('成员 section（nested）：含「纯分析才设为审查员、实操 / 勘察型走默认模型」逐成员指引', () => {
+  const host = teammateHost()
+  apply(host.ctx)
+  const text = sectionOf(host).text({ agent: teammateAgent([runEvent('using-agent-team')]) })
+  assert.match(text, /瞪眼/, '成员提醒必须以「瞪眼」限定：只有纯分析型下级子代理才设为审查员')
+  assert.match(text, /实操/, '成员提醒必须点明实操型子代理（跑命令 / 复现 / 抓日志 / 跑测试 / 改代码）走默认模型')
+  assert.match(text, /审查员|reviewer/, '成员提醒必须点明审查员 / reviewer 命名（仅纯分析型）')
+  assert.match(text, /不得命名 reviewer/, '成员提醒必须要求实操型 / 勘察型子代理不得命名 reviewer')
+  assert.match(text, /普通命名/, '成员提醒必须要求实操型 / 勘察型子代理用普通命名')
+  assert.match(text, /预设模型/, '成员提醒必须要求实操型 / 勘察型子代理走预设（默认）模型')
+  assert.match(text, /勘察/, '成员提醒必须写入勘察 / 摸底（A/B 边界）')
+  assert.match(text, /摸底/, '成员提醒必须写入勘察 / 摸底（A/B 边界）')
+})
+
+test('/using-agent-team <task>：带 task 的 notice 的 leadClause 携带排查类逐成员审查指引（纯分析才 reviewer、实操走默认）', () => {
+  const host = createHost({ tools: probeTools() })
+  apply(host.ctx)
+  // 先走一次带 toolSet 的 section 探测，刷新 latestCaps（命令 handler 没有 step toolSet，
+  // notice 只能按最近一次能力快照分文案）。
+  sectionOf(host).text({ agent: { session: { events: [runEvent('using-agent-team', 'on')] } }, toolSet: TOOL_SET_PROBE })
+  const { handler } = host.commands.registered[0]
+  const { agent, sent } = recordingAgent()
+  const result = handler({ rawInput: '排查登录超时问题', agent })
+  assert.equal(result.kind, 'success')
+  assert.equal(sent.steer.length, 1, '带 task 必须恰好 steer 一次')
+  const text = sent.steer[0].content[0].text
+  assert.match(text, /排查/, 'leadClause 必须提及排查类工作')
+  assert.match(text, /瞪眼/, 'leadClause 必须以「瞪眼」限定：只有纯分析型排查子代理才命名 reviewer')
+  assert.match(text, /实操/, 'leadClause 必须点明实操型排查（要动手）走默认模型')
+  assert.match(text, /普通命名/, 'leadClause 必须要求实操型排查用普通命名')
+  assert.match(text, /预设成员|预设模型/, 'leadClause 必须要求实操型 / 勘察型走预设（默认）模型')
+  assert.match(text, /必须委派/, 'leadClause 必须保留实现与测试 / 排查类工作必须委派的委派铁律')
+  assert.ok(text.includes('排查登录超时问题'), 'notice 必须携带任务原文')
+  assert.match(text, /勘察/, 'leadClause 必须写入勘察 / 摸底（A/B 边界）')
+  assert.match(text, /摸底/, 'leadClause 必须写入勘察 / 摸底（A/B 边界）')
+})
+
+test('leadGateReminder（dispatched 档）：本轮已派发后的提醒含实操型走默认模型指引', async () => {
+  const host = createHost({ tools: probeTools(), agentTeams: { tryMembership: () => undefined } })
+  apply(host.ctx)
+  const agent = {
+    id: 'lead-1',
+    session: {
+      id: 'session-lead-1',
+      events: [
+        runEvent('using-agent-team', 'on'),
+        { type: 'turn/start', data: { turn: 1 } },
+        { type: 'tool/call', data: { name: 'subagent' } },
+      ],
+    },
+    notices: [],
+    inject(message) { this.notices.push(message) },
+  }
+  const handlers = host.onCalls.filter(([event]) => event === 'tools/pre-execute').map(([, handler]) => handler)
+  assert.equal(handlers.length, 1, 'apply 必须恰好注册 1 个 tools/pre-execute 处理器')
+  const next = () => Promise.resolve({ kind: 'allow', via: 'next' })
+  let threw
+  try {
+    for (const handler of handlers) await handler({ callId: 'call-bash', name: 'bash', arguments: {}, agent, toolSet: TOOL_SET_PROBE, signal: new AbortController().signal }, next)
+  } catch (error) { threw = error }
+  assert.equal(threw, undefined, '门禁处理器不得抛异常')
+  assert.equal(agent.notices.length, 1, `dispatched 档必须恰好提醒一次，实际 ${agent.notices.length} 条：${JSON.stringify(agent.notices.map((m) => m.content?.[0]?.text))}`)
+  const text = agent.notices[0].content[0].text
+  assert.match(text, /\[team-gate\]/, '提醒必须带 [team-gate] 前缀')
+  assert.match(text, /本轮已派发成员/, 'dispatched 档提醒必须点明本轮已派发')
+  assert.match(text, /排查/, 'dispatched 档提醒必须点明排查类工作')
+  assert.match(text, /瞪眼/, 'dispatched 档提醒必须以「瞪眼」限定：只有纯分析型排查子代理命名 reviewer')
+  assert.match(text, /实操/, 'dispatched 档提醒必须点明实操型排查（跑命令 / 复现 / 抓日志 / 跑测试 / 改代码）')
+  assert.match(text, /审查代码模型/, 'dispatched 档提醒必须点明 reviewer 走审查代码模型')
+  assert.match(text, /预设成员|预设模型/, 'dispatched 档提醒必须要求实操型 / 勘察型走预设（默认）成员 / 子代理模型')
+  assert.match(text, /Lead 只做拆分/, 'dispatched 档提醒必须要求 Lead 只做拆分、派发、合并与校验')
+  assert.match(text, /勘察/, 'dispatched 档提醒必须写入勘察 / 摸底（A/B 边界）')
+  assert.match(text, /摸底/, 'dispatched 档提醒必须写入勘察 / 摸底（A/B 边界）')
 })

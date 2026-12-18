@@ -62,15 +62,20 @@ window.__ModuleLoader__.load({
 
     function routeOf(value) {
       var source = isObject(value) ? value : {};
-      return {
-        provider: nonEmptyString(source.provider) ? source.provider : '',
-        model: nonEmptyString(source.model) ? source.model : '',
-      };
+      var provider = nonEmptyString(source.provider) ? source.provider : '';
+      var model = nonEmptyString(source.model) ? source.model : '';
+      var effort = nonEmptyString(source.reasoningEffort) ? source.reasoningEffort.trim() : '';
+      if (provider !== '' && model !== '' && effort !== '') {
+        return { provider: provider, model: model, reasoningEffort: effort };
+      }
+      return { provider: provider, model: model };
     }
 
     function routeText(route) {
       var source = routeOf(route);
-      return source.provider ? source.provider + ' / ' + source.model : '继承默认';
+      if (!source.provider) return '继承默认';
+      var text = source.provider + ' / ' + source.model;
+      return source.reasoningEffort ? text + ' (' + source.reasoningEffort + ')' : text;
     }
 
     /** 工作区配置键：优先绝对路径，注册 id 仅作兜底；与 index.js 的 workspaceKey 同语义。 */
@@ -200,10 +205,13 @@ window.__ModuleLoader__.load({
       return {
         memberProvider: member.provider,
         memberModel: member.model,
+        memberEffort: nonEmptyString(member.reasoningEffort) ? member.reasoningEffort : '',
         subagentProvider: subagent.provider,
         subagentModel: subagent.model,
+        subagentEffort: nonEmptyString(subagent.reasoningEffort) ? subagent.reasoningEffort : '',
         reviewerProvider: reviewer.provider,
         reviewerModel: reviewer.model,
+        reviewerEffort: nonEmptyString(reviewer.reasoningEffort) ? reviewer.reasoningEffort : '',
       };
     }
 
@@ -216,12 +224,15 @@ window.__ModuleLoader__.load({
       var existing = isObject(source[key]) ? source[key] : {};
       var record = {};
       Object.keys(existing).forEach(function (name) { record[name] = existing[name]; });
-      var route = routeOf(draft && { provider: draft.memberProvider, model: draft.memberModel });
-      var subagent = routeOf(draft && { provider: draft.subagentProvider, model: draft.subagentModel });
-      var reviewer = routeOf(draft && { provider: draft.reviewerProvider, model: draft.reviewerModel });
-      record.member = { provider: route.provider, model: route.model };
-      record.subagent = { provider: subagent.provider, model: subagent.model };
-      record.reviewer = { provider: reviewer.provider, model: reviewer.model };
+      record.member = routeOf(draft && {
+        provider: draft.memberProvider, model: draft.memberModel, reasoningEffort: draft.memberEffort,
+      });
+      record.subagent = routeOf(draft && {
+        provider: draft.subagentProvider, model: draft.subagentModel, reasoningEffort: draft.subagentEffort,
+      });
+      record.reviewer = routeOf(draft && {
+        provider: draft.reviewerProvider, model: draft.reviewerModel, reasoningEffort: draft.reviewerEffort,
+      });
       next[key] = record;
       return next;
     }
@@ -247,16 +258,22 @@ window.__ModuleLoader__.load({
       var source = isObject(currentWorkspaces) ? currentWorkspaces : {};
       var next = {};
       Object.keys(source).forEach(function (name) { next[name] = source[name]; });
-      var route = routeOf(draft && { provider: draft.memberProvider, model: draft.memberModel });
-      var subagent = routeOf(draft && { provider: draft.subagentProvider, model: draft.subagentModel });
-      var reviewer = routeOf(draft && { provider: draft.reviewerProvider, model: draft.reviewerModel });
+      var memberInput = draft && {
+        provider: draft.memberProvider, model: draft.memberModel, reasoningEffort: draft.memberEffort,
+      };
+      var subagentInput = draft && {
+        provider: draft.subagentProvider, model: draft.subagentModel, reasoningEffort: draft.subagentEffort,
+      };
+      var reviewerInput = draft && {
+        provider: draft.reviewerProvider, model: draft.reviewerModel, reasoningEffort: draft.reviewerEffort,
+      };
       enumerableWorkspaceKeys(items).forEach(function (key) {
         var existing = isObject(source[key]) ? source[key] : {};
         var record = {};
         Object.keys(existing).forEach(function (name) { record[name] = existing[name]; });
-        record.member = { provider: route.provider, model: route.model };
-        record.subagent = { provider: subagent.provider, model: subagent.model };
-        record.reviewer = { provider: reviewer.provider, model: reviewer.model };
+        record.member = routeOf(memberInput);
+        record.subagent = routeOf(subagentInput);
+        record.reviewer = routeOf(reviewerInput);
         next[key] = record;
       });
       return next;
@@ -290,9 +307,9 @@ window.__ModuleLoader__.load({
 
     /** 三组模型路由的字段表：卡片、校验与禁用提示都只认这一张表，新增一组路由不会漏掉校验。 */
     var ROUTE_GROUPS = [
-      { providerField: 'memberProvider', modelField: 'memberModel', label: '成员模型' },
-      { providerField: 'subagentProvider', modelField: 'subagentModel', label: '子代理模型' },
-      { providerField: 'reviewerProvider', modelField: 'reviewerModel', label: '审查代码模型' },
+      { providerField: 'memberProvider', modelField: 'memberModel', effortField: 'memberEffort', label: '成员模型' },
+      { providerField: 'subagentProvider', modelField: 'subagentModel', effortField: 'subagentEffort', label: '子代理模型' },
+      { providerField: 'reviewerProvider', modelField: 'reviewerModel', effortField: 'reviewerEffort', label: '审查代码模型' },
     ];
 
     /** 单组路由的合法性口径：provider 与 model 必须「都为空」或「都非空」。 */
@@ -419,10 +436,29 @@ window.__ModuleLoader__.load({
       return routes;
     }
 
+    function normalizeReasoning(raw) {
+      if (!isObject(raw) || !Array.isArray(raw.efforts)) return undefined;
+      var efforts = [];
+      raw.efforts.forEach(function (item) {
+        if (!isObject(item) || !nonEmptyString(item.id)) return;
+        var id = item.id.trim();
+        var effort = {
+          id: id,
+          name: nonEmptyString(item.name) ? item.name.trim() : id,
+        };
+        if (nonEmptyString(item.description)) effort.description = item.description.trim();
+        efforts.push(effort);
+      });
+      if (efforts.length === 0) return undefined;
+      var result = { efforts: efforts };
+      if (nonEmptyString(raw.defaultEffort)) result.defaultEffort = raw.defaultEffort.trim();
+      return result;
+    }
+
     /**
      * 合并允许模型策略与模型目录，产出下拉选项。
      * input: { policy, catalog, current }（`current` 可为单个路由或路由数组；另有可选 `currents` 数组）
-     * 返回: { status, source, providers:[{provider,label,models:[{model,label}]}] }
+     * 返回: { status, source, providers:[{provider,label,models:[{model,label,reasoning?}]}] }
      */
     function buildModelOptions(input) {
       var source = isObject(input) ? input : {};
@@ -433,8 +469,29 @@ window.__ModuleLoader__.load({
       var byId = Object.create(null);
       var status = 'ready';
       var origin = 'current';
+      var catalogIndex = Object.create(null);
 
-      function add(provider, model, providerLabel, modelLabel) {
+      if (catalog !== null && Array.isArray(catalog.groups)) {
+        catalog.groups.forEach(function (group) {
+          var sourceGroup = isObject(group) ? group : {};
+          var provider = nonEmptyString(sourceGroup.id) ? sourceGroup.id : '';
+          if (provider === '') return;
+          var models = Array.isArray(sourceGroup.models) ? sourceGroup.models : [];
+          var byModel = catalogIndex[provider] || Object.create(null);
+          catalogIndex[provider] = byModel;
+          models.forEach(function (model) {
+            var sourceModel = isObject(model) ? model : {};
+            var id = nonEmptyString(sourceModel.id) ? sourceModel.id : '';
+            if (id === '') return;
+            byModel[id] = {
+              label: nonEmptyString(sourceModel.name) ? sourceModel.name : id,
+              reasoning: normalizeReasoning(sourceModel.reasoning),
+            };
+          });
+        });
+      }
+
+      function add(provider, model, providerLabel, modelLabel, explicitReasoning) {
         if (!nonEmptyString(provider)) return;
         var group = byId[provider];
         if (group === undefined) {
@@ -443,11 +500,21 @@ window.__ModuleLoader__.load({
           groups.push(group);
         }
         if (!nonEmptyString(model)) return;
+        var catInfo = catalogIndex[provider] ? catalogIndex[provider][model] : undefined;
+        var reasoning = explicitReasoning !== undefined ? explicitReasoning : (catInfo ? catInfo.reasoning : undefined);
         if (group.seen[model] !== undefined) {
           if (modelLabel && group.seen[model].label === group.seen[model].model) group.seen[model].label = modelLabel;
+          if (group.seen[model].reasoning === undefined && reasoning !== undefined) group.seen[model].reasoning = reasoning;
+          if (catInfo !== undefined && group.seen[model].__inCatalog === false) {
+            Object.defineProperty(group.seen[model], '__inCatalog', { value: true, enumerable: false, configurable: true });
+          }
           return;
         }
         var entry = { model: model, label: modelLabel || model };
+        if (reasoning !== undefined) entry.reasoning = reasoning;
+        if (catInfo === undefined) {
+          Object.defineProperty(entry, '__inCatalog', { value: false, enumerable: false, configurable: true });
+        }
         group.seen[model] = entry;
         group.models.push(entry);
       }
@@ -469,7 +536,7 @@ window.__ModuleLoader__.load({
             var sourceModel = isObject(model) ? model : {};
             var id = nonEmptyString(sourceModel.id) ? sourceModel.id : '';
             var name = nonEmptyString(sourceModel.name) ? sourceModel.name : id;
-            add(provider, id, providerLabel, name);
+            add(provider, id, providerLabel, name, normalizeReasoning(sourceModel.reasoning));
           });
         });
       } else if (catalog !== null && catalog.status === 'loading') {
@@ -498,6 +565,105 @@ window.__ModuleLoader__.load({
         if (options.providers[index].provider === provider) return options.providers[index];
       }
       return null;
+    }
+
+    function modelEntryOf(options, provider, model) {
+      if (!nonEmptyString(provider) || !nonEmptyString(model)) return null;
+      var group = providerGroupOf(options, provider);
+      if (group === null || !Array.isArray(group.models)) return null;
+      for (var index = 0; index < group.models.length; index += 1) {
+        if (group.models[index].model === model) return group.models[index];
+      }
+      return null;
+    }
+
+    /**
+     * 按当前选中的 (provider, model) 与模型目录状态构建思考强度下拉选项。
+     * 返回: { supported: boolean, disabled: boolean, options: Array<{ value, label, description? }> }
+     */
+    function buildEffortOptions(options, provider, model, currentEffort, catalogStatus) {
+      var selectedProvider = nonEmptyString(provider) ? provider : '';
+      var selectedModel = nonEmptyString(model) ? model : '';
+      var effort = nonEmptyString(currentEffort) ? currentEffort.trim() : '';
+      var effectiveCatalogStatus = nonEmptyString(catalogStatus)
+        ? catalogStatus
+        : (isObject(options) && nonEmptyString(options.status) ? options.status : 'unavailable');
+
+      if (selectedProvider === '' || selectedModel === '') {
+        return {
+          supported: false,
+          disabled: true,
+          options: [{ value: '', label: '请先选择模型' }],
+        };
+      }
+
+      var entry = modelEntryOf(options, selectedProvider, selectedModel);
+      var reasoning = entry !== null ? normalizeReasoning(entry.reasoning) : undefined;
+
+      if (reasoning !== undefined) {
+        var defaultId = nonEmptyString(reasoning.defaultEffort) ? reasoning.defaultEffort : '';
+        var defaultLabel = defaultId;
+        var hasCurrent = false;
+        var effortChoices = [];
+
+        reasoning.efforts.forEach(function (item) {
+          if (defaultId !== '' && item.id === defaultId) defaultLabel = item.name;
+          if (effort !== '' && item.id === effort) hasCurrent = true;
+          var choice = { value: item.id, label: item.name };
+          if (nonEmptyString(item.description)) choice.description = item.description;
+          effortChoices.push(choice);
+        });
+
+        var list = [{
+          value: '',
+          label: defaultId !== '' ? '模型默认（' + defaultLabel + '）' : '模型默认',
+        }].concat(effortChoices);
+
+        if (effort !== '' && !hasCurrent) {
+          list.push({ value: effort, label: effort + '（当前配置）' });
+        }
+
+        return {
+          supported: true,
+          disabled: false,
+          options: list,
+        };
+      }
+
+      if (effectiveCatalogStatus === 'ready' && entry !== null && entry.__inCatalog !== false) {
+        if (effort !== '') {
+          return {
+            supported: false,
+            disabled: false,
+            options: [
+              { value: '', label: '不支持思考强度（清除）' },
+              { value: effort, label: effort + '（当前配置，模型不支持）' },
+            ],
+          };
+        }
+        return {
+          supported: false,
+          disabled: true,
+          options: [{ value: '', label: '不支持思考强度' }],
+        };
+      }
+
+      if (effort !== '') {
+        return {
+          supported: false,
+          disabled: false,
+          options: [
+            { value: '', label: '模型默认' },
+            { value: effort, label: effort + '（当前配置）' },
+          ],
+        };
+      }
+
+      return {
+        supported: false,
+        disabled: true,
+        options: [{ value: '', label: effectiveCatalogStatus === 'loading' ? '加载模型目录中…' : '模型默认' }],
+      };
     }
 
     // ------------------------------------------------------------------
@@ -906,9 +1072,9 @@ window.__ModuleLoader__.load({
         var keyState = React.useState(null);
         var selectedKey = keyState[0], setSelectedKey = keyState[1];
         var draftState = React.useState({
-          memberProvider: '', memberModel: '',
-          subagentProvider: '', subagentModel: '',
-          reviewerProvider: '', reviewerModel: '',
+          memberProvider: '', memberModel: '', memberEffort: '',
+          subagentProvider: '', subagentModel: '', subagentEffort: '',
+          reviewerProvider: '', reviewerModel: '', reviewerEffort: '',
         });
         var draft = draftState[0], setDraft = draftState[1];
         var hostGlobals = hostGlobalsOf(snapshot.value);
@@ -1050,12 +1216,13 @@ window.__ModuleLoader__.load({
           setSelectedKey(event.target.value === '' ? null : event.target.value);
         }
 
-        function changeProvider(field, modelField, options, provider) {
+        function changeProvider(field, modelField, effortField, options, provider) {
           resetFeedback();
           setDraft(function (previous) {
             var next = {};
             Object.keys(previous).forEach(function (name) { next[name] = previous[name]; });
             next[field] = provider;
+            next[effortField] = '';
             if (provider === '') {
               next[modelField] = '';
               return next;
@@ -1066,12 +1233,23 @@ window.__ModuleLoader__.load({
           });
         }
 
-        function changeModel(field, model) {
+        function changeModel(field, effortField, model) {
           resetFeedback();
           setDraft(function (previous) {
             var next = {};
             Object.keys(previous).forEach(function (name) { next[name] = previous[name]; });
             next[field] = model;
+            next[effortField] = '';
+            return next;
+          });
+        }
+
+        function changeEffort(effortField, effort) {
+          resetFeedback();
+          setDraft(function (previous) {
+            var next = {};
+            Object.keys(previous).forEach(function (name) { next[name] = previous[name]; });
+            next[effortField] = effort;
             return next;
           });
         }
@@ -1264,17 +1442,43 @@ window.__ModuleLoader__.load({
           return list;
         }
 
-        function renderRouteCard(title, description, options, inheritedRoute, providerField, modelField, emptyHint) {
+        function renderRouteCard(title, description, options, inheritedRoute, providerField, modelField, effortField, emptyHint) {
           var provider = draft[providerField];
           var model = draft[modelField];
+          var effort = draft[effortField] || '';
           var group = providerGroupOf(options, provider);
           var noModels = provider !== '' && (group === null || group.models.length === 0);
+          var effortState = buildEffortOptions(options, provider, model, effort, catalogState.catalog.status);
           var providerHint = inheritedRoute.provider
             ? '留空则继承全局默认：' + routeText(inheritedRoute)
             : (emptyHint === undefined || emptyHint === '' ? '留空则继承全局默认路由' : emptyHint);
           var modelHint = provider === ''
             ? '选择 provider 后可选模型'
-            : noModels ? '该 provider 暂无可选模型' : ('当前：' + routeText({ provider: provider, model: model }));
+            : noModels ? '该 provider 暂无可选模型' : ('当前：' + routeText({ provider: provider, model: model, reasoningEffort: effort }));
+          var selectedEffortOption = null;
+          for (var effortIndex = 0; effortIndex < effortState.options.length; effortIndex += 1) {
+            if (effortState.options[effortIndex].value === effort) {
+              selectedEffortOption = effortState.options[effortIndex];
+              break;
+            }
+          }
+          var effortHint = '';
+          if (selectedEffortOption !== null && nonEmptyString(selectedEffortOption.description)) {
+            effortHint = selectedEffortOption.description;
+          } else if (provider === '' || model === '') {
+            effortHint = '选择模型后可设置思考强度';
+          } else if (effortState.supported) {
+            effortHint = '留空则使用模型默认思考强度';
+          } else if (catalogState.catalog.status === 'ready') {
+            effortHint = effort !== '' ? '当前模型不支持思考强度，切回首项可清除' : '该模型不支持思考强度';
+          } else {
+            effortHint = '模型目录未就绪，暂使用当前配置或模型默认';
+          }
+          var effortChoices = effortState.options.map(function (opt) {
+            var props = { key: opt.value, value: opt.value };
+            if (nonEmptyString(opt.description)) props.title = opt.description;
+            return h('option', props, opt.label);
+          });
           var catalogHint = null;
           if (options.status === 'loading') catalogHint = h('p', { className: 'fsx-hint' }, '模型目录加载中…');
           else if (options.status === 'error') {
@@ -1300,10 +1504,13 @@ window.__ModuleLoader__.load({
             h('div', { className: 'fsx-grid' },
               renderSelect('fsx-' + providerField, 'Provider', providerHint, provider,
                 editable !== true, providerChoices(options),
-                function (next) { changeProvider(providerField, modelField, options, next); }),
+                function (next) { changeProvider(providerField, modelField, effortField, options, next); }),
               renderSelect('fsx-' + modelField, 'Model', modelHint, model,
                 editable !== true || provider === '' || noModels, modelChoices(provider, options),
-                function (next) { changeModel(modelField, next); })),
+                function (next) { changeModel(modelField, effortField, next); }),
+              renderSelect('fsx-' + effortField, '思考强度', effortHint, effort,
+                editable !== true || effortState.disabled === true, effortChoices,
+                function (next) { changeEffort(effortField, next); })),
             catalogHint);
         }
 
@@ -1419,11 +1626,11 @@ window.__ModuleLoader__.load({
               h('p', { className: 'fsx-card-desc' }, '模型路由跟随工作区保存')),
             workspaceSelect),
           renderRouteCard('成员模型', 'Team 成员子代理使用的模型路由（flat 模式下成员不派子代理，此路由不生效）',
-            memberOptions, inherited.member, 'memberProvider', 'memberModel'),
+            memberOptions, inherited.member, 'memberProvider', 'memberModel', 'memberEffort'),
           renderRouteCard('子代理模型', '普通 subagent 使用的模型路由',
-            subagentOptions, inherited.subagent, 'subagentProvider', 'subagentModel'),
-          renderRouteCard('审查代码模型', '审查代码成员 / 子代理（如 name="reviewer"）单独使用的模型路由；留空则回退到成员 / 子代理路由',
-            reviewerOptions, inherited.reviewer, 'reviewerProvider', 'reviewerModel', '留空则回退到成员 / 子代理路由'),
+            subagentOptions, inherited.subagent, 'subagentProvider', 'subagentModel', 'subagentEffort'),
+          renderRouteCard('审查代码模型', '审查代码及纯"瞪眼"分析型排查 / 找问题 / 审计子代理（只读代码推理，不跑命令、不复现、不改文件；如 name="reviewer"、"reviewer-1"）单独使用的模型路由；要跑命令、复现、抓日志、跑测试、改代码的实操型排查与实现任务开工前的勘察 / 摸底不要用该命名，仍走成员 / 子代理路由；留空则回退到成员 / 子代理路由',
+            reviewerOptions, inherited.reviewer, 'reviewerProvider', 'reviewerModel', 'reviewerEffort', '留空则回退到成员 / 子代理路由'),
           h('section', { className: 'fsx-card fsx-field' },
             renderSelect('fsx-mode', '委派模式', 'A：成员可派子代理；B：只用成员，成员不再派子代理。', mode,
               globalsEditable !== true,
@@ -1552,6 +1759,7 @@ window.__ModuleLoader__.load({
       inject: ['slots', 'configForms', 'layout', 'workspaces', 'sessions', 'remote', 'remote.session'],
       apply: apply,
       __test: {
+        buildEffortOptions: buildEffortOptions,
         buildModelOptions: buildModelOptions,
         buildDraft: buildDraft,
         buildSaveOperations: buildSaveOperations,

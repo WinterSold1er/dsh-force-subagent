@@ -26,7 +26,7 @@ description: Use when organizing or running an agent team with `agent-team` (via
 ### 2. 批量扇出派发（Batch Fan-Out Spawning）
 - **严禁串行等待循环**：严禁采用 `subagent(A) -> wait -> subagent(B) -> wait` 的低效模式。
 - **单轮并发拉起**：
-  - Lead 在同一轮中并行发起全部 `subagent` 调用，拉起所有初始并行 Worker（例如 `backend-dev`, `frontend-dev`, `tester`，以及命名为 `name: "reviewer"` 的 Reviewer——插件按名路由到「审查代码模型」）。
+  - Lead 在同一轮中并行发起全部 `subagent` 调用，拉起所有初始并行 Worker（例如 `backend-dev`, `frontend-dev`, `tester`，以及命名为 `name: "reviewer"` 的 Reviewer——插件按名路由到「审查代码模型」）；对**以找问题为主旨的排查 / 诊断 / 只读审计任务**，初始并行成员按「子代理是否动手」二分派发：纯「瞪眼」分析型子代理（只读代码 / 看 diff / 纯推理，不跑命令、不复现、不改文件）命名为 `reviewer` 家族（如 `reviewer-1`, `reviewer-2`, `audit-reviewer`）；实操型子代理（跑命令、复现、抓日志、跑测试、连服务调试、改代码）用普通命名（`debugger` / `investigator` / `worker-*`），走默认路由——严禁整支队伍统一命名 `reviewer`（见 §6）。
   - 每个 Worker 的 prompt 必须自包含：包含其角色定位、工作目录、互斥写入边界（`write_scopes`）、执行哪个看板任务与验收标准。
 - **自驱完工模式（保留 Pull-based 自驱精神）**：
   - 指示 Worker 自驱：执行被指派任务 -> 真实校验 -> `send_message` 回传结果给 Lead（Lead 更新看板状态），做完即停。
@@ -47,6 +47,14 @@ description: Use when organizing or running an agent team with `agent-team` (via
 ### 5. 尽力并行与空转纪律（Best-Effort Parallelism & Idle Discipline）
 - **并行是“尽量”而非“必须”**：并行只是缩短关键路径的手段，不是硬指标。任务存在真实依赖、或拆分成本高于收益时，照常串行执行，不要为凑并发硬拆任务。
 - **无任务成员不得轮询**：没有就绪任务的成员保持 `inactive` 即可，不需要持续轮询；由 Lead 在依赖解除后用 `send_message` 唤醒。
-- **模型与思考强度跟随插件路由**：模型分配由 `dsh-force-subagent` 按工作区/全局配置统一路由（成员模型 / 子代理模型 / 审查代码模型）；Reviewer 成员（命名 `reviewer`）路由到「审查代码模型」，未单独配置时回退成员/子代理路由。
+- **模型与思考强度跟随插件路由**：模型分配由 `dsh-force-subagent` 按工作区/全局配置统一路由（成员模型 / 子代理模型 / 审查代码模型）；Reviewer 成员（命名 `reviewer`）路由到「审查代码模型」，未单独配置时回退成员/子代理路由。「审查代码模型」不仅用于开发后把关的单个 `reviewer`，也用于**以找问题为主旨的排查 / 诊断 / 只读审计任务中的纯「瞪眼」分析型子代理**（只读代码 / 看 diff / 纯推理，不跑命令、不复现、不改文件；`reviewer-1` / `reviewer-2` / `audit-reviewer` 等全部走审查代码模型路由）；该类任务的实操型子代理（跑命令、复现、抓日志、跑测试、连服务调试、改代码）命名为 `debugger` / `investigator` / `worker-*` 等普通命名、走默认成员 / 子代理路由——这是正确口径而非路由丢失。
   - 派发调用一般不手动传 `provider` / `model` / `reasoning_effort`（`subagent_fork` 不接受这些参数；本地模型不支持思考强度时禁止传 `reasoning_effort`）。
   - Leader 与 Reviewer 角色思考强度高于其余成员的期望，通过模型/思考强度配置实现而非派发 prompt；派发 prompt 不得要求成员“拉满思考强度”。
+
+### 6. 排查类任务的切分与命名规范（Investigation Tasks）
+- **适用范围**：任务主旨本身就是找问题、根因排查、只读审计（而非实现任务开工前的勘察 / 摸底）。本节的命名规范只约束其中的**纯分析型子代理**；实操型子代理（跑命令、复现、抓日志、跑测试、连服务调试、改代码）不适用本节的 `reviewer` 命名，用普通命名走默认路由。实现任务开工前的勘察 / 摸底仍走预设 subagent / member 模型，不得命名 reviewer。
+- **切分方式**：按模块 / 检查维度 / 范围互斥并行扇出——每个子排查任务声明独立的 `read_scopes`（如按子系统、按检查维度、按文件范围划分），严禁两个并行成员的范围相交；各子任务之间保持 `blocked_by: []`，同轮批量拉起。
+- **命名规范（强制，按「子代理是否动手」二分）**：
+  - **纯分析型子代理**（只读代码 / 看 diff / 纯推理，不跑命令、不复现、不改文件）：必须命名为 `reviewer` 家族——`reviewer`、`reviewer-1`、`reviewer-2`、`audit-reviewer` 等，以命中「审查代码模型」路由；严禁给它们用普通命名。
+  - **实操型子代理**（跑命令、复现、抓日志、跑测试、连服务调试、改代码）：用普通命名——`debugger`、`investigator`、`worker-*` 等，走默认成员 / 子代理路由；严禁命名为 `reviewer` 家族，否则实操被错送审查模型，违背「实操走默认模型」。
+- **取证纪律**：纯分析型子代理只做只读取证（read / grep / glob 读文件、固化证据），不跑命令、不复现、不擅自修改业务代码；实操型子代理可以跑命令、复现、抓日志、读运行时输出，但发现可修复问题时以报告 / 建议形式交回 Lead，不擅自修改业务代码——由 Lead 决定是否另派开发成员修复。

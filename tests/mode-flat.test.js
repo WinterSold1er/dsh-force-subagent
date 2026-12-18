@@ -293,3 +293,34 @@ test('I) 模式只影响成员侧委派口径，Lead 取证门禁与 flat 无关
   assert.equal(decisions.filter((d) => d?.kind === 'deny').length, 0, 'flat 不得把 Lead 的 team_task_create 拦掉')
   assert.equal(nextCalls, 1, `Lead 放行必须恰好调用 next 一次，实际 ${nextCalls} 次`)
 })
+
+test('F-N1 flat 门禁：同一 turn 内成员再派子代理提醒一次；插话（真人消息）后再次触发 → 必须再提醒一次', async () => {
+  const ownEvents = [
+    { type: 'turn/start', data: { turn: 1 } },
+    { type: 'user/message', data: { source: { kind: 'user' } } },
+  ]
+  const host = memberHost()
+  apply(host.ctx, { mode: 'flat' })
+  const agent = {
+    session: { events: ownEvents },
+    notices: [],
+    inject(message) { this.notices.push(message) },
+    membership: { role: 'teammate', id: 'team-1', name: 'worker-1', root: { session: { events: [runEvent('on')] } } },
+  }
+  // 首次命中（委派入口）→ 1 条提醒。
+  const first = await gateOutcome(host, execOf('subagent', agent))
+  assert.equal(first.threw, undefined, 'F-N1：首次触发不得抛异常')
+  assert.equal(agent.notices.length, 1, `F-N1：首次命中必须投递 1 条提醒，实际 ${agent.notices.length} 条`)
+  assert.match(agent.notices[0]?.content?.[0]?.text ?? '', /flat 模式/, 'F-N1：提醒必须点明 flat 模式')
+  // R-1 回归：同 turn 换委派工具再次调用 → 不重复提醒（锚点不依赖工具名）。
+  await gateOutcome(host, execOf('subagent_fork', agent))
+  assert.equal(agent.notices.length, 1, `F-N1：同 turn 换工具不得重复提醒，实际 ${agent.notices.length} 条`)
+  // 插话落地：同 turn 追加一条真人 user/message。
+  ownEvents.push({ type: 'user/message', data: { source: { kind: 'user' } } })
+  await gateOutcome(host, execOf('subagent', agent))
+  assert.equal(agent.notices.length, 2, `F-N1：插话后必须再提醒一次，实际 ${agent.notices.length} 条`)
+  const text = agent.notices[1]?.content?.[0]?.text ?? ''
+  assert.equal(agent.notices[1]?.source?.form, 'notice', 'F-N1：提醒必须走 notice 通道')
+  assert.match(text, /flat 模式/, `F-N1：插话提醒必须点明 flat 模式，实际「${text}」`)
+  assert.match(text, /「subagent」/, `F-N1：插话提醒必须点名当次工具 subagent，实际「${text}」`)
+})
