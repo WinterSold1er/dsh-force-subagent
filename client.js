@@ -14,7 +14,7 @@
  *
  * 模型下拉的数据源：
  * - 子代理允许模型策略（ctx.configForms.get('subagent-model-selection-settings')）；
- * - 宿主模型目录（ctx.get('remote').session.modelCatalog()）。
+ * - 宿主模型目录（DSH 0.3+：remote.models.catalog()；旧宿主：remote.session.modelCatalog()）。
  * 策略启用时以 allowedModels 为合法性围栏；否则使用模型目录；始终并入当前值。
  */
 window.__ModuleLoader__.load({
@@ -988,7 +988,22 @@ window.__ModuleLoader__.load({
         var catalog = state[0], setCatalog = state[1];
         var generation = React.useRef(0);
 
-        var load = React.useCallback(function () {
+        /**
+         * 解析宿主模型目录的请求函数：DSH 0.3+ 把目录从 session/modelCatalog 迁到
+         * models/catalog（remote.models.catalog()），旧宿主仍走 remote.session.modelCatalog()。
+         * 用 ctx.get 读取命名空间服务可绕开 inject 守卫：旧宿主没有 remote.models 时返回
+         * undefined 而不是抛错，从而无损回退；优先新接口。
+         */
+        var resolveCatalogRequest = React.useCallback(function () {
+          var models;
+          try {
+            models = ctx.get('remote.models');
+          } catch (error) {
+            models = undefined;
+          }
+          if (models !== null && models !== undefined && typeof models.catalog === 'function') {
+            return function () { return models.catalog(); };
+          }
           var remote;
           try {
             remote = ctx.get('remote');
@@ -996,7 +1011,15 @@ window.__ModuleLoader__.load({
             remote = undefined;
           }
           var session = remote !== null && remote !== undefined ? remote.session : undefined;
-          if (session === null || session === undefined || typeof session.modelCatalog !== 'function') {
+          if (session !== null && session !== undefined && typeof session.modelCatalog === 'function') {
+            return function () { return session.modelCatalog(); };
+          }
+          return null;
+        }, []);
+
+        var load = React.useCallback(function () {
+          var requestCatalog = resolveCatalogRequest();
+          if (requestCatalog === null) {
             setCatalog({ status: 'unavailable', groups: [], failures: [], error: '' });
             return;
           }
@@ -1006,7 +1029,7 @@ window.__ModuleLoader__.load({
             return { status: 'loading', groups: previous.groups, failures: [], error: '' };
           });
           Promise.resolve()
-            .then(function () { return session.modelCatalog(); })
+            .then(function () { return requestCatalog(); })
             .then(function (response) {
               if (generation.current !== current) return;
               if (response !== null && response !== undefined && response.ok === true && isObject(response.value)) {
@@ -1026,7 +1049,7 @@ window.__ModuleLoader__.load({
                 error: failure instanceof Error ? failure.message : String(failure),
               });
             });
-        }, []);
+        }, [resolveCatalogRequest]);
 
         React.useEffect(function () {
           load();
@@ -1036,17 +1059,20 @@ window.__ModuleLoader__.load({
           } catch (error) {
             remote = undefined;
           }
-          var off;
+          var offs = [];
           if (remote !== null && remote !== undefined && typeof remote.$on === 'function') {
-            try {
-              off = remote.$on('llm/adapters-updated', load);
-            } catch (error) {
-              off = undefined;
-            }
+            ['llm/adapters-updated', 'llm/models-updated'].forEach(function (eventName) {
+              try {
+                var off = remote.$on(eventName, load);
+                if (typeof off === 'function') offs.push(off);
+              } catch (error) {
+                // 旧宿主不转发该事件名时跳过，不影响其余事件订阅
+              }
+            });
           }
           return function () {
             generation.current += 1;
-            if (typeof off === 'function') off();
+            offs.forEach(function (off) { off(); });
           };
         }, [load]);
 

@@ -291,11 +291,15 @@ function makeEnv(options) {
   };
 
   var remoteService = {
-    session: {
+    session: options.sessionCatalog === false ? {} : {
       modelCatalog() { return Promise.resolve(options.catalog); },
     },
     $on() { return function () {}; },
   };
+  // DSH 0.3+ 把模型目录迁到 remote.models.catalog()（独立命名空间服务）。
+  var modelsService = options.modelsCatalog === true
+    ? { catalog() { return Promise.resolve(options.catalog); } }
+    : undefined;
 
   var ctx = {
     configForms: {
@@ -341,6 +345,10 @@ function makeEnv(options) {
         };
       }
       if (name === 'remote') return remoteService;
+      if (name === 'remote.models') {
+        if (modelsService === undefined) throw new Error('no such service: ' + name);
+        return modelsService;
+      }
       throw new Error('no such service: ' + name);
     },
   };
@@ -1415,4 +1423,163 @@ test('策略白名单启用时（allowedModels 仅有 provider/model），仍能
     plain(env.mutations[0].operations).find((op) => op.path[0] === 'workspaces').value['/repo/a'].member,
     { provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'max' },
   );
+});
+
+test('DSH 0.3+：仅提供 remote.models.catalog()（无 session.modelCatalog）时目录照常加载并可选思考强度', async () => {
+  const env = makeEnv({
+    config: {
+      value: {
+        enabled: true,
+        mode: 'nested',
+        workspaces: {
+          '/repo/a': {
+            member: { provider: 'deepseek', model: 'deepseek-reasoner' },
+          },
+        },
+      },
+      revision: 1,
+    },
+    policy: { status: 'ready', value: { enabled: false, allowedModels: [] } },
+    workspaces: WORKSPACES,
+    sessionCatalog: false,
+    modelsCatalog: true,
+    catalog: {
+      ok: true,
+      value: {
+        groups: [
+          {
+            id: 'deepseek',
+            name: 'DeepSeek',
+            models: [{
+              id: 'deepseek-reasoner',
+              name: 'DeepSeek Reasoner',
+              reasoning: {
+                efforts: [
+                  { id: 'off', name: 'Off', description: '关闭思考' },
+                  { id: 'low', name: 'Low', description: '轻量推理' },
+                  { id: 'high', name: 'High' },
+                  { id: 'max', name: 'Max' },
+                ],
+                defaultEffort: 'high',
+              },
+            }],
+          },
+          {
+            id: 'openai',
+            name: 'OpenAI',
+            models: [{ id: 'gpt-4o', name: 'GPT-4o' }],
+          },
+        ],
+        failures: [],
+      },
+    },
+  });
+
+  const panel = env.panel();
+  panel.render();
+  await settle();
+  let tree = panel.render();
+  findById(tree, 'fsx-workspace')[0].props.onChange({ target: { value: '/repo/a' } });
+  tree = panel.render();
+  tree = panel.render();
+
+  // Provider 列表来自 models.catalog() 的完整分组，而不是只剩当前配置
+  assert.deepEqual(optionValues(findById(tree, 'fsx-memberProvider')[0]), ['', 'deepseek', 'openai']);
+
+  const memberEffort = findById(tree, 'fsx-memberEffort')[0];
+  assert.equal(memberEffort.props.disabled, false, 'remote.models.catalog() 可用时思考强度下拉必须启用');
+  assert.deepEqual(optionValues(memberEffort), ['', 'off', 'low', 'high', 'max']);
+  assert.equal(collectNodes(memberEffort.children)[0].children[0], '模型默认（High）');
+
+  findById(tree, 'fsx-memberEffort')[0].props.onChange({ target: { value: 'max' } });
+  tree = panel.render();
+  findById(tree, 'fsx-save')[0].props.onClick();
+  await settle();
+
+  assert.equal(env.mutations.length, 1);
+  assert.deepEqual(
+    plain(env.mutations[0].operations).find((op) => op.path[0] === 'workspaces').value['/repo/a'].member,
+    { provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'max' },
+  );
+});
+
+test('新旧目录接口并存时优先 remote.models.catalog()，且两个接口都缺失时思考强度保持禁用', async () => {
+  const catalog = {
+    ok: true,
+    value: {
+      groups: [{
+        id: 'dp',
+        name: 'DeepSeek Provider',
+        models: [{
+          id: 'm1',
+          name: 'Model One',
+          reasoning: { efforts: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }] },
+        }],
+      }],
+      failures: [],
+    },
+  };
+
+  // 新接口有数据、旧接口返回错误：必须走新接口
+  const legacyFails = {
+    ok: false,
+    error: { code: 'stale', message: 'legacy endpoint removed' },
+  };
+  const env = makeEnv({
+    config: {
+      value: {
+        enabled: true,
+        workspaces: { '/repo/a': { member: { provider: 'dp', model: 'm1' } } },
+      },
+      revision: 1,
+    },
+    policy: { status: 'ready', value: { enabled: false, allowedModels: [] } },
+    workspaces: WORKSPACES,
+    catalog,
+    modelsCatalog: true,
+  });
+  const legacySession = {
+    modelCatalog() { return Promise.resolve(legacyFails); },
+  };
+  // 注入一个「旧接口存在但失败」的 remote，验证 models.catalog 优先于 session.modelCatalog
+  const originalGet = env.ctx.get;
+  env.ctx.get = function (name) {
+    if (name === 'remote') return { session: legacySession, $on() { return function () {}; } };
+    return originalGet.call(this, name);
+  };
+
+  const panel = env.panel();
+  panel.render();
+  await settle();
+  let tree = panel.render();
+  findById(tree, 'fsx-workspace')[0].props.onChange({ target: { value: '/repo/a' } });
+  tree = panel.render();
+  tree = panel.render();
+  const enabledEffort = findById(tree, 'fsx-memberEffort')[0];
+  assert.equal(enabledEffort.props.disabled, false, '必须优先使用 remote.models.catalog() 而不是失败的旧接口');
+  assert.deepEqual(optionValues(enabledEffort), ['', 'low', 'high']);
+
+  // 两个接口都缺失：目录不可用，思考强度禁用并给出未就绪提示
+  const noCatalog = makeEnv({
+    config: {
+      value: {
+        enabled: true,
+        workspaces: { '/repo/a': { member: { provider: 'dp', model: 'm1' } } },
+      },
+      revision: 1,
+    },
+    policy: { status: 'ready', value: { enabled: false, allowedModels: [] } },
+    workspaces: WORKSPACES,
+    catalog: catalog,
+    sessionCatalog: false,
+  });
+  const panel2 = noCatalog.panel();
+  panel2.render();
+  await settle();
+  let tree2 = panel2.render();
+  findById(tree2, 'fsx-workspace')[0].props.onChange({ target: { value: '/repo/a' } });
+  tree2 = panel2.render();
+  tree2 = panel2.render();
+  assert.equal(findById(tree2, 'fsx-memberEffort')[0].props.disabled, true);
+  assert.equal(textOf(findById(tree2, 'fsx-memberEffort-hint')[0]), '模型目录未就绪，暂使用当前配置或模型默认');
 });
