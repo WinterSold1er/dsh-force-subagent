@@ -37,6 +37,8 @@ const NEGATIVE_ASSERTION = /没有探测到委派工具|没有委派能力|未�
 const DISPATCH_INSTRUCTION = /再在单轮内并行 subagent 拉起|用 list_agents 记下成员名/
 /** 命令 notice 的固定前缀，用来证明 notice 真的投递了、不是空串。 */
 const NOTICE_PREFIX = /^\[?【强制委派提醒】/
+/** 公屏判断要求：正面档 notice 必须要求把【先判断】结果与理由写在可见回复正文，不只在内部思考里。 */
+const PUBLIC_JUDGEMENT = /公屏[\s\S]{0,80}可见[\s\S]{0,120}(结果与理由|结果.*理由)[\s\S]{0,80}任务类型[\s\S]{0,40}选择的路径[\s\S]{0,40}不要只写在内部思考/
 
 /** 探测降级 warn 的语义族（不是全部 warn）。 */
 const isProbeFallbackWarning = (message) =>
@@ -212,6 +214,7 @@ test('N1) 命令先于任何探测（section 未装配、无工具调用）→ n
 
   assert.match(text, NEUTRAL_CAPS, `N1：未确认必须说「真实工具面尚未确认」。实际：${text}`)
   assert.match(text, NEUTRAL_DEFER, `N1：未确认必须把能力判断让给同轮 section。实际：${text}`)
+  assert.doesNotMatch(text, PUBLIC_JUDGEMENT, `N1：能力未确认时不得预先下达公屏判断要求（能力判断让给 section）。实际：${text}`)
   assert.doesNotMatch(text, POSITIVE_COMMAND, `N1：能力未确认时不得出现「必须委派」类正面命令。实际：${text}`)
   assert.doesNotMatch(text, NEGATIVE_ASSERTION, `N1：能力未确认时不得断言「没有委派工具 / 直接执行即可」。实际：${text}`)
 
@@ -252,9 +255,11 @@ test('N2) 探测成功后按档分文案：team / standard 必须正面、none �
       assert.match(text, POSITIVE_COMMAND, `${label}：非 none 档必须给出正面委派命令（与 N1 的中性句互斥）。实际：${text}`)
       assert.doesNotMatch(text, NEGATIVE_ASSERTION, `${label}：探测到委派工具却断言「没有委派能力」= 自相矛盾。实际：${text}`)
       assert.match(section, DISPATCH_INSTRUCTION, `${label}：非 none 档 section 必须含派发指引。实际：${section.slice(0, 300)}`)
+      assert.match(text, PUBLIC_JUDGEMENT, `${label}：正面档 notice 必须要求把【先判断】结果与理由写在公屏（可见回复正文）。实际：${text}`)
     } else {
       assert.match(text, NEGATIVE_ASSERTION, `${label}：none 档必须明确「未检测到委派工具 / 直接执行」。实际：${text}`)
       assert.doesNotMatch(text, POSITIVE_COMMAND, `${label}：none 档再命令「必须委派」就是同轮两条打架的指令。实际：${text}`)
+      assert.doesNotMatch(text, PUBLIC_JUDGEMENT, `${label}：none 档直说直接执行，不得再要求先写【先判断】结果（矛盾指令）。实际：${text}`)
     }
   }
 

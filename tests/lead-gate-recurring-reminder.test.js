@@ -168,6 +168,17 @@ function assertReminderContract(text, label, statePattern) {
   assert.match(text, /不得调用/, `${label}：关闭提示必须说明不得调用约束（如调研类任务不得调用 self_work_intent），实际「${text}」`)
 }
 
+/** 公屏判断要求：具备委派工具时，【先判断】的结果与理由必须写在可见回复正文，不只在内部思考里。 */
+function assertPublicJudgement(text, label) {
+  assert.ok(text.includes('公屏'), `${label}：必须要求把【先判断】写在公屏，实际「${text}」`)
+  assert.ok(text.includes('可见'), `${label}：必须指明公屏是发给用户的可见回复正文，实际「${text}」`)
+  assert.ok(text.includes('调用任何工具前'), `${label}：公屏判断必须在调用任何工具前完成，实际「${text}」`)
+  assert.ok(/【先判断】的?结果|判断.*结果/.test(text) && /结果与理由|结果.*理由/.test(text), `${label}：必须写出判断结果与理由，实际「${text}」`)
+  assert.ok(text.includes('任务类型'), `${label}：公屏内容必须含任务类型，实际「${text}」`)
+  assert.ok(/选择的路径|选择路径/.test(text), `${label}：公屏内容必须含选择的路径，实际「${text}」`)
+  assert.ok(/不要只写在内部思考/.test(text), `${label}：必须明确不得只写在内部思考里，实际「${text}」`)
+}
+
 /* ────────────────────────── 1. 注册契约 ────────────────────────── */
 
 test('R1 self_work_intent 注册契约：register 收到 name / parameters.reason（必填非空 string）/ output(ok,message) / execute', () => {
@@ -477,4 +488,23 @@ test('R18 none 工具面下的插话变体（N=2）：提醒含「插话」且�
   assertReminderContract(text, 'R18 none 档插话变体', /插话/)
   assert.match(text, /self_work_intent/, `R18：none 工具面下的插话变体同样必须带 self_work_intent 关闭提示，实际「${text}」`)
   assert.deepEqual(host.warnings, [], `R18：不得产生 warn，实际：${JSON.stringify(host.warnings)}`)
+})
+
+test('R19 公屏判断要求：未派发 / 已派发 / 插话三态都要求把【先判断】结果与理由写在可见回复正文；none 档无此矛盾指令', async () => {
+  const preFixture = leadFixture([runEvent('on'), turnStart(1)])
+  await assertAllowed(preFixture.host, 'bash', preFixture.agent, 'R19 未派发')
+  assertPublicJudgement(reminderText(preFixture.agent.notices[0]), 'R19 未派发态')
+  const postFixture = leadFixture([runEvent('on'), turnStart(1), toolCall('subagent')])
+  await assertAllowed(postFixture.host, 'write', postFixture.agent, 'R19 已派发')
+  assertPublicJudgement(reminderText(postFixture.agent.notices[0]), 'R19 已派发态')
+  const interruptFixture = leadFixture([runEvent('on'), turnStart(1), humanMessage(), humanMessage()])
+  await assertAllowed(interruptFixture.host, 'bash', interruptFixture.agent, 'R19 插话')
+  assertPublicJudgement(reminderText(interruptFixture.agent.notices[0]), 'R19 插话变体')
+  // none 档直说「直接执行」，再要求先写【先判断】结果就是矛盾：普通态与插话态都不得出现公屏判断句。
+  const { host, agent } = leadFixture([runEvent('on'), turnStart(1)], { toolNames: ['bash'] })
+  await assertAllowed(host, 'bash', agent, 'R19 none 档')
+  assert.doesNotMatch(reminderText(agent.notices[0]), /公屏|不要只写在内部思考/, `R19：none 档不得出现公屏判断要求，实际「${reminderText(agent.notices[0])}」`)
+  const { host: steerHost, agent: steerAgent } = leadFixture([runEvent('on'), turnStart(1), humanMessage(), humanMessage()], { toolNames: ['bash'] })
+  await assertAllowed(steerHost, 'bash', steerAgent, 'R19 none 档插话')
+  assert.doesNotMatch(reminderText(steerAgent.notices[0]), /公屏|不要只写在内部思考/, `R19：none 档插话变体不得出现公屏判断要求，实际「${reminderText(steerAgent.notices[0])}」`)
 })

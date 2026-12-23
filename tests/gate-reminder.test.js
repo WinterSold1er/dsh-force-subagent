@@ -310,6 +310,17 @@ test('flat 模式提示词：Lead 段要求「拆小任务 + 单轮并行 subage
   assert.doesNotMatch(nestedText, /flat 模式/, 'nested 成员段不得出现 flat 口径')
 })
 
+/** 公屏判断要求：【先判断】的结果与理由必须写在用户可见的回复正文（公屏），不只在内部思考里。 */
+const assertPublicJudgement = (text, label) => {
+  assert.ok(text.includes('公屏'), `${label}：必须要求把【先判断】写在公屏，实际：${text}`)
+  assert.ok(text.includes('可见'), `${label}：必须指明公屏是发给用户的可见回复正文，实际：${text}`)
+  assert.ok(text.includes('调用任何工具前'), `${label}：公屏判断必须在调用任何工具前完成，实际：${text}`)
+  assert.ok(/【先判断】的?结果|判断.*结果/.test(text) && /结果与理由|结果.*理由/.test(text), `${label}：必须写出判断结果与理由，实际：${text}`)
+  assert.ok(text.includes('任务类型'), `${label}：公屏内容必须含任务类型，实际：${text}`)
+  assert.ok(/选择的路径|选择路径/.test(text), `${label}：公屏内容必须含选择的路径，实际：${text}`)
+  assert.ok(/不要只写在内部思考/.test(text), `${label}：必须明确不得只写在内部思考里，实际：${text}`)
+}
+
 test('Lead 段提示词：【先判断】有序决策流程（调研/排查/对比/评估类必须派发 subagents；非调研类可先做最小范围编排调研；仅第 ② 步得出需要时才可 self_work_intent，调研类任务不得调用）', () => {
   const host = createHost({ agentTeams: { tryMembership: (agent) => agent?.membership ?? undefined } })
   apply(host.ctx, { mode: 'flat' })
@@ -330,6 +341,8 @@ test('Lead 段提示词：【先判断】有序决策流程（调研/排查/对�
     /调研类任务[\s\S]{0,200}不得调用/.test(leadText) || /不得调用[\s\S]{0,200}self_work_intent/.test(leadText),
     `register 可用时 Lead 段必须说明调研类任务不得调用 self_work_intent，实际：${leadText}`,
   )
+  // 公屏要求（flat + optOutReady）：判断结果与理由必须打在可见回复正文，不只在内部思考里。
+  assertPublicJudgement(leadText, 'flat/optOutReady Lead 段')
   // 降级夹具（withToolsRegister=false）：仍不点名 self_work_intent（既有口径保留），但决策流程与工具注册无关、必须存在。
   const degradeHost = createHost({ agentTeams: { tryMembership: (agent) => agent?.membership ?? undefined }, withToolsRegister: false })
   apply(degradeHost.ctx, { mode: 'flat' })
@@ -337,6 +350,8 @@ test('Lead 段提示词：【先判断】有序决策流程（调研/排查/对�
   const degradeText = degradeHost.sections[0].text({ agent: agentOf({ id: 'prompt-judge-degrade', events: [runEvent('on')] }), toolSet: TOOL_SET })
   assert.doesNotMatch(degradeText, /self_work_intent/, `register 缺失时 Lead 段不得点名 self_work_intent，实际：${degradeText}`)
   assert.match(degradeText, /【先判断/, `降级夹具的【先判断】决策流程必须存在（计数与文案流程与工具注册无关），实际：${degradeText}`)
+  // 公屏要求与 self_work_intent 注册无关：降级（optOutReady=false）Lead 段同样必须要求写在公屏。
+  assertPublicJudgement(degradeText, '降级/optOutReady=false Lead 段')
 })
 
 test('门禁口径：Lead 段必须预先告知「取证 + 实现 + 执行」会收到按段计数重提醒（每累计 3 次）并照常执行，成员段同为「放行 + 提醒」', () => {
