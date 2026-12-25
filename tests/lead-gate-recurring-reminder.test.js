@@ -36,6 +36,7 @@ const { apply } = plugin
 const GATE_EVENT = 'tools/pre-execute'
 const COMMAND_NAME = 'using-agent-team'
 const SELF_WORK_TOOL = 'self_work_intent'
+const JUDGEMENT_TOOL = 'dispatch_judgement'
 
 /** 探测成 team 档：team_task_create 可见 + 全套委派工具（提醒里的 team_task_create → subagent 出路依赖它）。 */
 const TEAM_TOOL_NAMES = [
@@ -153,6 +154,13 @@ function findSelfWorkTool(host) {
   return found[0]
 }
 
+/** 从注册捕获里取出 dispatch_judgement 工具定义（必须恰好注册一次）。 */
+function findJudgementTool(host) {
+  const found = host.registeredTools.filter((tool) => tool?.name === JUDGEMENT_TOOL)
+  assert.equal(found.length, 1, `必须恰好注册 1 个 ${JUDGEMENT_TOOL} 工具，实际 ${found.length} 个`)
+  return found[0]
+}
+
 /** 提醒文案的契约要点逐条核对（注册成功夹具专用）。 */
 function assertReminderContract(text, label, statePattern) {
   assert.match(text, /^\[team-gate\] 提醒：/, `${label}：提醒前缀必须是「[team-gate] 提醒：」，实际「${text}」`)
@@ -168,15 +176,22 @@ function assertReminderContract(text, label, statePattern) {
   assert.match(text, /不得调用/, `${label}：关闭提示必须说明不得调用约束（如调研类任务不得调用 self_work_intent），实际「${text}」`)
 }
 
-/** 公屏判断要求：具备委派工具时，【先判断】的结果与理由必须写在可见回复正文，不只在内部思考里。 */
-function assertPublicJudgement(text, label) {
-  assert.ok(text.includes('公屏'), `${label}：必须要求把【先判断】写在公屏，实际「${text}」`)
-  assert.ok(text.includes('可见'), `${label}：必须指明公屏是发给用户的可见回复正文，实际「${text}」`)
-  assert.ok(text.includes('调用任何工具前'), `${label}：公屏判断必须在调用任何工具前完成，实际「${text}」`)
-  assert.ok(/【先判断】的?结果|判断.*结果/.test(text) && /结果与理由|结果.*理由/.test(text), `${label}：必须写出判断结果与理由，实际「${text}」`)
-  assert.ok(text.includes('任务类型'), `${label}：公屏内容必须含任务类型，实际「${text}」`)
-  assert.ok(/选择的路径|选择路径/.test(text), `${label}：公屏内容必须含选择的路径，实际「${text}」`)
+/** dispatch_judgement 判断要求：具备委派工具且两工具注册成功时，必须先调用该工具以工具调用 UI 呈现，不写可见回复正文纯文本、不只写在内部思考里。 */
+function assertDispatchJudgement(text, label) {
+  assert.ok(text.includes('dispatch_judgement'), `${label}：必须点名 dispatch_judgement 工具，实际「${text}」`)
+  assert.ok(text.includes('工具调用 UI'), `${label}：必须说明以工具调用 UI 呈现，实际「${text}」`)
+  assert.ok(text.includes('不要写成可见回复正文的纯文本'), `${label}：必须明确不要写成可见回复正文的纯文本，实际「${text}」`)
   assert.ok(/不要只写在内部思考/.test(text), `${label}：必须明确不得只写在内部思考里，实际「${text}」`)
+  assert.ok(text.includes('调用任何其他工具之前'), `${label}：dispatch_judgement 必须在调用任何其他工具之前完成，实际「${text}」`)
+  assert.ok(/【先判断】的?结果|判断.*结果/.test(text) && /结果与理由|结果.*理由/.test(text), `${label}：必须写出判断结果与理由，实际「${text}」`)
+  assert.ok(text.includes('task_type') && text.includes('path') && text.includes('reason'), `${label}：必须点名 task_type / path / reason 三个字段，实际「${text}」`)
+  assert.ok(!text.includes('公屏'), `${label}：新契约不得再要求写公屏，实际「${text}」`)
+}
+
+function assertNoDispatchJudgement(text, label) {
+  assert.ok(!text.includes('dispatch_judgement'), `${label}：不得点名 dispatch_judgement，实际「${text}」`)
+  assert.ok(!text.includes('公屏'), `${label}：不得要求写公屏，实际「${text}」`)
+  assert.ok(!/不要只写在内部思考/.test(text), `${label}：不得保留旧判断呈现要求，实际「${text}」`)
 }
 
 /* ────────────────────────── 1. 注册契约 ────────────────────────── */
@@ -211,6 +226,31 @@ test('R1 self_work_intent 注册契约：register 收到 name / parameters.reaso
   assert.equal(outputProps.message?.type, 'string', 'output schema 必须含 message:string')
   assert.equal(typeof tool.execute, 'function', '必须提供 execute(args, exec)')
   assert.deepEqual(host.warnings, [], `注册成功不得产生任何 warn，实际：${JSON.stringify(host.warnings)}`)
+  // 同一注册块紧随其后注册 dispatch_judgement：恰好两个工具、顺序固定，两者都成功才就绪。
+  assert.deepEqual(host.registeredTools.map((registered) => registered?.name), [SELF_WORK_TOOL, JUDGEMENT_TOOL],
+    `必须恰好注册 self_work_intent 与 dispatch_judgement 两个工具且顺序固定，实际：${JSON.stringify(host.registeredTools.map((registered) => registered?.name))}`)
+  const judgement = findJudgementTool(host)
+  assert.equal(judgement.name, JUDGEMENT_TOOL)
+  assert.equal(typeof judgement.description, 'string')
+  assert.ok(judgement.description.length > 0, 'dispatch_judgement description 不得为空')
+  assert.match(judgement.description, /工具调用 UI/, `R1：dispatch_judgement description 必须说明工具调用 UI 呈现，实际「${judgement.description}」`)
+  assert.match(judgement.description, /不要写成可见回复正文的纯文本/, `R1：dispatch_judgement description 必须禁止可见回复正文纯文本，实际「${judgement.description}」`)
+  assert.equal(judgement.parameters?.type, 'object', 'dispatch_judgement parameters 必须是 object schema')
+  assert.deepEqual([...(judgement.parameters.required ?? [])].sort(), ['path', 'reason', 'task_type'],
+    `dispatch_judgement required 必须恰好为 task_type / path / reason，实际：${JSON.stringify(judgement.parameters.required)}`)
+  assert.equal(judgement.parameters.additionalProperties, false, 'dispatch_judgement additionalProperties 必须为 false')
+  for (const field of ['task_type', 'path', 'reason']) {
+    const schema = judgement.parameters.properties?.[field]
+    assert.equal(schema?.type, 'string', `dispatch_judgement ${field} 必须是 string，实际：${JSON.stringify(schema)}`)
+    assert.ok(Number(schema?.minLength) >= 1, `dispatch_judgement ${field} 必须 minLength>=1，实际 minLength=${schema?.minLength}`)
+  }
+  const judgementOutput = judgement.output?.schema ?? {}
+  assert.equal(judgementOutput.properties?.ok?.type, 'boolean', 'dispatch_judgement output schema 必须含 ok:boolean')
+  assert.equal(judgementOutput.properties?.message?.type, 'string', 'dispatch_judgement output schema 必须含 message:string')
+  assert.deepEqual([...(judgementOutput.required ?? [])].sort(), ['message', 'ok'], 'dispatch_judgement output required 必须为 ok / message')
+  assert.equal(judgementOutput.additionalProperties, false, 'dispatch_judgement output additionalProperties 必须为 false')
+  assert.equal(typeof judgement.output?.render, 'function', 'dispatch_judgement output 必须提供 render')
+  assert.equal(typeof judgement.execute, 'function', 'dispatch_judgement 必须提供 execute(args, exec)')
 })
 
 /* ────────────────────────── 2. 计数与重提醒 ────────────────────────── */
@@ -437,6 +477,7 @@ test('R15 tools 服务没有 register：插件不崩、无任何注册相关 war
   assert.equal(agent.notices.length, 1, `R15：降级不影响提醒投递，实际 ${agent.notices.length} 条`)
   const text = reminderText(agent.notices[0])
   assert.doesNotMatch(text, /self_work_intent/, `R15：降级时提醒文案不得点名 self_work_intent，实际「${text}」`)
+  assertNoDispatchJudgement(text, 'R15 降级提醒')
   assert.match(text, /^\[team-gate\] 提醒：/, `R15：前缀不变，实际「${text}」`)
   assert.match(text, /本段第 1 次受门禁调用/, `R15：计数口径不受注册降级影响，实际「${text}」`)
   // 计数节律同样不受影响：连续 6 次仍有 2 条。
@@ -451,6 +492,7 @@ test('R16 register 抛错：不崩、warn 一次说明注册失败、optOut 文�
   await assertAllowed(host, 'bash', agent, 'R16 bash')
   assert.equal(agent.notices.length, 1, `R16：注册失败不影响提醒投递，实际 ${agent.notices.length} 条`)
   assert.doesNotMatch(reminderText(agent.notices[0]), /self_work_intent/, `R16：注册失败时提醒文案不得点名 self_work_intent，实际「${reminderText(agent.notices[0])}」`)
+  assertNoDispatchJudgement(reminderText(agent.notices[0]), 'R16 注册失败提醒')
   assert.match(reminderText(agent.notices[0]), /每累计 3 次/, `R16：计数口径不受注册失败影响，实际「${reminderText(agent.notices[0])}」`)
 })
 
@@ -490,21 +532,127 @@ test('R18 none 工具面下的插话变体（N=2）：提醒含「插话」且�
   assert.deepEqual(host.warnings, [], `R18：不得产生 warn，实际：${JSON.stringify(host.warnings)}`)
 })
 
-test('R19 公屏判断要求：未派发 / 已派发 / 插话三态都要求把【先判断】结果与理由写在可见回复正文；none 档无此矛盾指令', async () => {
+test('R19 dispatch_judgement 判断要求：未派发 / 已派发 / 插话三态都要求先调用工具以工具调用 UI 呈现；none 档无此矛盾指令', async () => {
   const preFixture = leadFixture([runEvent('on'), turnStart(1)])
   await assertAllowed(preFixture.host, 'bash', preFixture.agent, 'R19 未派发')
-  assertPublicJudgement(reminderText(preFixture.agent.notices[0]), 'R19 未派发态')
+  assertDispatchJudgement(reminderText(preFixture.agent.notices[0]), 'R19 未派发态')
   const postFixture = leadFixture([runEvent('on'), turnStart(1), toolCall('subagent')])
   await assertAllowed(postFixture.host, 'write', postFixture.agent, 'R19 已派发')
-  assertPublicJudgement(reminderText(postFixture.agent.notices[0]), 'R19 已派发态')
+  assertDispatchJudgement(reminderText(postFixture.agent.notices[0]), 'R19 已派发态')
   const interruptFixture = leadFixture([runEvent('on'), turnStart(1), humanMessage(), humanMessage()])
   await assertAllowed(interruptFixture.host, 'bash', interruptFixture.agent, 'R19 插话')
-  assertPublicJudgement(reminderText(interruptFixture.agent.notices[0]), 'R19 插话变体')
-  // none 档直说「直接执行」，再要求先写【先判断】结果就是矛盾：普通态与插话态都不得出现公屏判断句。
+  assertDispatchJudgement(reminderText(interruptFixture.agent.notices[0]), 'R19 插话变体')
+  // none 档直说「直接执行」，再要求先调用 dispatch_judgement 声明【先判断】就是矛盾：普通态与插话态都不得出现该提示。
   const { host, agent } = leadFixture([runEvent('on'), turnStart(1)], { toolNames: ['bash'] })
   await assertAllowed(host, 'bash', agent, 'R19 none 档')
-  assert.doesNotMatch(reminderText(agent.notices[0]), /公屏|不要只写在内部思考/, `R19：none 档不得出现公屏判断要求，实际「${reminderText(agent.notices[0])}」`)
+  assertNoDispatchJudgement(reminderText(agent.notices[0]), 'R19 none 档')
   const { host: steerHost, agent: steerAgent } = leadFixture([runEvent('on'), turnStart(1), humanMessage(), humanMessage()], { toolNames: ['bash'] })
   await assertAllowed(steerHost, 'bash', steerAgent, 'R19 none 档插话')
-  assert.doesNotMatch(reminderText(steerAgent.notices[0]), /公屏|不要只写在内部思考/, `R19：none 档插话变体不得出现公屏判断要求，实际「${reminderText(steerAgent.notices[0])}」`)
+  assertNoDispatchJudgement(reminderText(steerAgent.notices[0]), 'R19 none 档插话变体')
+})
+
+/* ────────────────────────── 6. dispatch_judgement execute ────────────────────────── */
+
+test('R20 dispatch_judgement execute：三个字段逐个缺失 / 空白 / 非字符串 → ok:false；成员两路与未开启 → ok:false；Lead 成功含三字段实际值；畸形输入不抛错', async () => {
+  const events = [runEvent('on'), turnStart(1)]
+  const { host, agent } = leadFixture(events)
+  const tool = findJudgementTool(host)
+  const valid = { task_type: '实现类', path: '直接派发', reason: '模块边界清晰' }
+  const badArgs = [
+    ['全部缺失', {}],
+    ['缺 task_type', { path: valid.path, reason: valid.reason }],
+    ['缺 path', { task_type: valid.task_type, reason: valid.reason }],
+    ['缺 reason', { task_type: valid.task_type, path: valid.path }],
+    ['task_type 空串', { ...valid, task_type: '' }],
+    ['path 全空白', { ...valid, path: '  \t ' }],
+    ['reason 全空白', { ...valid, reason: '   ' }],
+    ['task_type 非字符串', { ...valid, task_type: 123 }],
+    ['path 为 null', { ...valid, path: null }],
+  ]
+  for (const [label, args] of badArgs) {
+    const result = await tool.execute(args, { agent })
+    assert.equal(result.ok, false, `R20 ${label}：必须 ok:false，实际 ${JSON.stringify(result)}`)
+    assert.equal(typeof result.message, 'string')
+    assert.ok(result.message.length > 0, `R20 ${label}：message 不得为空`)
+    assert.match(result.message, /task_type.*path.*reason/, `R20 ${label}：拒绝文案必须点名三个字段，实际「${result.message}」`)
+  }
+  // 成员身份两路：delegationDepth>=1 与 membership.role==='teammate'。
+  const byDepth = { id: 'sub-dj', session: { id: 'session-dj-depth', header: { delegationDepth: 1 }, snapshotEvents: () => events } }
+  const depthResult = await tool.execute(valid, { agent: byDepth })
+  assert.equal(depthResult.ok, false, `R20 delegationDepth=1：必须 ok:false，实际 ${JSON.stringify(depthResult)}`)
+  assert.match(depthResult.message, /仅 Lead/, `R20 delegationDepth=1：拒绝文案必须含「仅 Lead」，实际「${depthResult.message}」`)
+  const teammate = {
+    id: 'mate-dj',
+    session: { id: 'session-dj-mate', snapshotEvents: () => events },
+    membership: { role: 'teammate', id: 'team-1', name: 'worker-dj', root: { session: { snapshotEvents: () => events } } },
+  }
+  const teammateResult = await tool.execute(valid, { agent: teammate })
+  assert.equal(teammateResult.ok, false, `R20 teammate：必须 ok:false，实际 ${JSON.stringify(teammateResult)}`)
+  assert.match(teammateResult.message, /仅 Lead/, `R20 teammate：拒绝文案必须含「仅 Lead」，实际「${teammateResult.message}」`)
+  // 未开启 /using-agent-team。
+  const offFixture = leadFixture([turnStart(1)])
+  const offResult = await findJudgementTool(offFixture.host).execute(valid, { agent: offFixture.agent })
+  assert.equal(offResult.ok, false, `R20 未开启：必须 ok:false，实际 ${JSON.stringify(offResult)}`)
+  assert.ok(typeof offResult.message === 'string' && offResult.message.length > 0, 'R20 未开启：message 不得为空')
+  // Lead 成功：ok:true 且 message 含三个字段的实际值。
+  const ok = await tool.execute(valid, { agent })
+  assert.equal(ok.ok, true, `R20 Lead 成功：必须 ok:true，实际 ${JSON.stringify(ok)}`)
+  for (const value of Object.values(valid)) {
+    assert.ok(ok.message.includes(value), `R20 Lead 成功：message 必须含实际字段值「${value}」，实际「${ok.message}」`)
+  }
+  assert.match(ok.message, /已记录【先判断】/, `R20 Lead 成功：message 必须说明已记录【先判断】，实际「${ok.message}」`)
+  // 畸形输入：exec / session 缺失、args 缺失或为 null → ok:false 且不抛错。
+  const malformed = [
+    ['无 exec', [valid, undefined]],
+    ['空 exec', [valid, {}]],
+    ['无 session', [valid, { agent: { id: 'no-session' } }]],
+    ['args 为 null', [null, { agent }]],
+    ['args 与 exec 皆缺', [undefined, undefined]],
+  ]
+  for (const [label, callArgs] of malformed) {
+    let result
+    assert.doesNotThrow(() => { result = tool.execute(...callArgs) }, `R20 ${label}：execute 不得抛错`)
+    assert.equal(result?.ok, false, `R20 ${label}：必须 ok:false，实际 ${JSON.stringify(result)}`)
+  }
+})
+
+test('R21 调用 dispatch_judgement 本身不触发门禁提醒、不消耗受门禁计数；成功后不关闭本段提醒', async () => {
+  const events = [runEvent('on'), turnStart(1)]
+  const { host, agent } = leadFixture(events)
+  await assertAllowed(host, JUDGEMENT_TOOL, agent, 'R21 dispatch_judgement 自身调用')
+  assert.equal(agent.notices.length, 0, `R21：dispatch_judgement 自身调用不得触发提醒，实际 ${agent.notices.length} 条`)
+  await assertAllowed(host, 'bash', agent, 'R21 豁免后 bash')
+  assert.equal(agent.notices.length, 1, `R21：dispatch_judgement 不得消耗受门禁计数，实际 ${agent.notices.length} 条`)
+  assert.match(reminderText(agent.notices[0]), /本段第 1 次受门禁调用/, `R21：bash 必须仍是第 1 次计数，实际「${reminderText(agent.notices[0])}」`)
+  // execute 成功也只记录判断、不关闭提醒：随后受门禁调用仍提醒。
+  const result = await findJudgementTool(host).execute(
+    { task_type: '实现类', path: '直接派发', reason: '边界清晰' },
+    { agent },
+  )
+  assert.equal(result.ok, true, `R21：dispatch_judgement execute 成功前置，实际 ${JSON.stringify(result)}`)
+  await assertAllowed(host, 'bash', agent, 'R21 execute 成功后 bash')
+  assert.equal(agent.notices.length, 1, `R21：dispatch_judgement 成功不得关闭本段提醒（第 2 次命中静默是计数节律，第 4 次仍提醒），实际 ${agent.notices.length} 条`)
+  await assertAllowed(host, 'bash', agent, 'R21 execute 成功后 bash 第 3 次')
+  await assertAllowed(host, 'bash', agent, 'R21 execute 成功后 bash 第 4 次')
+  assert.equal(agent.notices.length, 2, `R21：dispatch_judgement 成功后计数必须照常走到第 4 次提醒，实际 ${agent.notices.length} 条`)
+  assert.match(reminderText(agent.notices[1]), /本段第 4 次受门禁调用/, `R21：execute 成功后第 4 次仍须提醒，实际「${reminderText(agent.notices[1])}」`)
+})
+
+test('R22 dispatch_judgement 与 self_work_intent 分工：dispatch 成功不关闭提醒，self_work_intent 成功仍可关闭', async () => {
+  const events = [runEvent('on'), turnStart(1)]
+  const { host, agent } = leadFixture(events)
+  const judgement = await findJudgementTool(host).execute(
+    { task_type: '实现类', path: '先做最小范围调研再派发', reason: '需要确认模块边界' },
+    { agent },
+  )
+  assert.equal(judgement.ok, true, `R22：dispatch_judgement 前置成功，实际 ${JSON.stringify(judgement)}`)
+  await assertAllowed(host, 'bash', agent, 'R22 dispatch 成功后 bash')
+  assert.equal(agent.notices.length, 1, `R22：dispatch 成功后提醒必须仍在，实际 ${agent.notices.length} 条`)
+  const selfWork = await findSelfWorkTool(host).execute(
+    { reason: '任务类型：实现；缺少编排信息：模块边界；自查范围：只读边界；派发后：按边界拆分派发' },
+    { agent },
+  )
+  assert.equal(selfWork.ok, true, `R22：self_work_intent 前置成功，实际 ${JSON.stringify(selfWork)}`)
+  for (const gated of ['bash', 'read', 'write', 'bash']) await assertAllowed(host, gated, agent, `R22 self_work 关闭后 ${gated}`)
+  assert.equal(agent.notices.length, 1, `R22：self_work_intent 成功后本段不得再提醒，实际 ${agent.notices.length} 条`)
 })

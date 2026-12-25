@@ -667,6 +667,147 @@ window.__ModuleLoader__.load({
     }
 
     // ------------------------------------------------------------------
+    // dispatch_judgement 工具行（tool.call.toolview keyed 视图）纯模型
+    // ------------------------------------------------------------------
+
+    function judgementFirstLine(text) {
+      var newline = text.indexOf('\n');
+      return newline === -1 ? text : text.slice(0, newline);
+    }
+
+    function judgementStringField(source, key) {
+      if (!isObject(source)) return '';
+      var value = source[key];
+      return typeof value === 'string' ? value.trim() : '';
+    }
+
+    /**
+     * 从 argsRaw（可能是不完整的流式 JSON）或 args 对象里尽力提取
+     * task_type / path / reason。JSON.parse 失败时用正则抢救已出现的字段，
+     * 仍失败则返回 rawSummary（原始参数首行截断），不抛错。
+     */
+    function parseJudgementArgs(argsRaw, argsObject) {
+      var fields = { taskType: '', path: '', reason: '', rawSummary: '' };
+      if (nonEmptyString(argsRaw)) {
+        fields.rawSummary = judgementFirstLine(argsRaw).slice(0, 80);
+        var parsed = null;
+        try {
+          parsed = JSON.parse(argsRaw);
+        } catch (parseError) {
+          parsed = null;
+        }
+        if (isObject(parsed)) {
+          fields.taskType = judgementStringField(parsed, 'task_type');
+          fields.path = judgementStringField(parsed, 'path');
+          fields.reason = judgementStringField(parsed, 'reason');
+          return fields;
+        }
+        var keys = [['task_type', 'taskType'], ['path', 'path'], ['reason', 'reason']];
+        for (var index = 0; index < keys.length; index += 1) {
+          var match = new RegExp('"' + keys[index][0] + '"\\s*:\\s*"((?:\\\\.|[^"\\\\])*)"').exec(argsRaw);
+          if (match !== null && match[1] !== '') fields[keys[index][1]] = match[1];
+        }
+        return fields;
+      }
+      if (typeof argsObject === 'string') return parseJudgementArgs(argsObject, null);
+      if (isObject(argsObject)) {
+        fields.taskType = judgementStringField(argsObject, 'task_type');
+        fields.path = judgementStringField(argsObject, 'path');
+        fields.reason = judgementStringField(argsObject, 'reason');
+      }
+      return fields;
+    }
+
+    /** 与 ui-skill SkillRow.resultText 同口径：只拼 {type:'text',text}，其余块 JSON 化。 */
+    function judgementResultText(block) {
+      if (!isObject(block) || !Array.isArray(block.content)) return null;
+      var parts = [];
+      for (var index = 0; index < block.content.length; index += 1) {
+        var item = block.content[index];
+        if (isObject(item) && item.type === 'text' && typeof item.text === 'string') parts.push(item.text);
+        else if (item !== null && item !== undefined) {
+          try { parts.push(JSON.stringify(item, null, 2)); } catch (stringifyError) { parts.push(String(item)); }
+        }
+      }
+      if (parts.length === 0 && isObject(block.error)) {
+        var name = nonEmptyString(block.error.name) ? block.error.name : 'Error';
+        var code = nonEmptyString(block.error.code) ? block.error.code : '';
+        parts.push(code !== '' ? name + ': ' + code : name);
+      }
+      return parts.join('\n') || null;
+    }
+
+    /**
+     * dispatch_judgement 工具行的纯解析模型；DispatchJudgementRow 与 __test 共用。
+     * 入参可为 (phase, block)、{ phase, block } 或裸 block（按 content/kind 推断 result、
+     * 按 argsRaw/args 推断 start、其余 preparing）；null/非对象一律按 preparing 的空模型返回。
+     * 返回 { taskType, path, reason, output, state, summary, rawSummary }：
+     * state ∈ preparing | running | ok | error | stopped；output 仅 result 阶段有值（否则 null）。
+     */
+    function judgementRowModel(input, phaseHint) {
+      var phase = '';
+      var block = null;
+      if (typeof input === 'string' && isObject(phaseHint)) {
+        phase = input;
+        block = phaseHint;
+      } else if (isObject(input) && isObject(input.block)) {
+        phase = nonEmptyString(input.phase) ? input.phase : '';
+        block = input.block;
+      } else if (isObject(input)) {
+        block = input;
+      }
+      if (phase === '') {
+        if (isObject(block) && (Array.isArray(block.content) || 'kind' in block)) phase = 'result';
+        else if (isObject(block) && ('argsRaw' in block || 'args' in block)) phase = 'start';
+        else phase = 'preparing';
+      }
+      if (phase !== 'preparing' && phase !== 'start' && phase !== 'result') phase = 'preparing';
+      if (!isObject(block)) block = {};
+
+      var args = { taskType: '', path: '', reason: '', rawSummary: '' };
+      if (phase === 'start') {
+        args = parseJudgementArgs(
+          nonEmptyString(block.argsRaw) ? block.argsRaw : undefined,
+          block.args,
+        );
+        if (args.taskType === '' && args.path === '' && args.reason === '' && args.rawSummary === ''
+          && isObject(block.call)) {
+          args = parseJudgementArgs(nonEmptyString(block.call.argsRaw) ? block.call.argsRaw : undefined, block.call.args);
+        }
+      } else if (phase === 'result') {
+        var callArgsRaw = isObject(block.call) && nonEmptyString(block.call.argsRaw) ? block.call.argsRaw : undefined;
+        args = parseJudgementArgs(
+          callArgsRaw !== undefined ? callArgsRaw : (nonEmptyString(block.argsRaw) ? block.argsRaw : undefined),
+          isObject(block.call) ? block.call.args : block.args,
+        );
+      }
+
+      var output = phase === 'result' ? judgementResultText(block) : null;
+      var state = 'preparing';
+      if (phase === 'start') state = 'running';
+      else if (phase === 'result') {
+        if (isObject(block.error) && block.error.code === 'interrupted') state = 'stopped';
+        else if (block.isError === true || (isObject(block.error) && (nonEmptyString(block.error.name) || nonEmptyString(block.error.code) || nonEmptyString(block.error.message)))) state = 'error';
+        else state = 'ok';
+      }
+      var summary;
+      if (phase === 'preparing') summary = '判断中…';
+      else if (nonEmptyString(args.path)) summary = args.path;
+      else if (nonEmptyString(args.taskType)) summary = args.taskType;
+      else if (nonEmptyString(args.rawSummary)) summary = args.rawSummary;
+      else summary = 'Lead 先判断';
+      return {
+        taskType: args.taskType,
+        path: args.path,
+        reason: args.reason,
+        output: output,
+        state: state,
+        summary: summary,
+        rawSummary: args.rawSummary,
+      };
+    }
+
+    // ------------------------------------------------------------------
     // 样式：一次注入、幂等、作用域限定 #dsh-force-subagent
     // ------------------------------------------------------------------
 
@@ -776,6 +917,48 @@ window.__ModuleLoader__.load({
       '}',
     ].join('\n');
 
+    // dispatch_judgement 工具行样式：工具行渲染在对话区而非 #dsh-force-subagent 面板内，
+    // 因此自带宿主变量 fallback，不依赖面板作用域变量；并并入 PANEL_CSS（面板打开时也有一份）。
+    var JUDGEMENT_STYLE_ID = 'dsh-force-subagent-judgement-style';
+    var JUDGEMENT_CSS = [
+      '.fsx-judgement{--fsx-j-text:var(--dsw-alias-label-primary,#0f1115);--fsx-j-muted:var(--dsw-alias-label-secondary,#61666b);--fsx-j-hair:var(--dsw-alias-border-l2,rgba(0,0,0,.1));--fsx-j-accent:var(--dsw-alias-state-business-primary,#4176e6);--fsx-j-err:var(--dsw-alias-state-error-primary,#ec1313);--fsx-j-hover:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.12));color:var(--fsx-j-text);font-family:var(--dsw-font-family,system-ui,-apple-system,"Segoe UI",sans-serif);font-size:13px;line-height:20px;}',
+      '.fsx-judgement-head{display:flex;align-items:center;gap:8px;width:100%;padding:6px 8px;background:transparent;border:0;border-radius:8px;color:inherit;font:inherit;text-align:left;cursor:pointer;}',
+      '.fsx-judgement-head:not(:disabled):hover{background:var(--fsx-j-hover);}',
+      '.fsx-judgement-head:focus-visible{outline:2px solid var(--fsx-j-accent);outline-offset:2px;}',
+      '.fsx-judgement-icon{display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;flex:none;border-radius:6px;background:var(--fsx-j-hover);color:var(--fsx-j-text);font-size:11px;}',
+      '.fsx-judgement-title{font-weight:600;white-space:nowrap;flex:none;}',
+      '.fsx-judgement-summary{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--fsx-j-muted);}',
+      '.fsx-judgement[data-state="error"] .fsx-judgement-summary{color:var(--fsx-j-err);}',
+      '.fsx-judgement[data-state="preparing"] .fsx-judgement-summary,.fsx-judgement[data-state="running"] .fsx-judgement-summary{color:var(--fsx-j-muted);}',
+      '.fsx-judgement-chevron{margin-left:auto;flex:none;color:var(--fsx-j-muted);transition:transform .15s ease;}',
+      '.fsx-judgement-head[aria-expanded="true"] .fsx-judgement-chevron{transform:rotate(90deg);}',
+      '.fsx-judgement-body{display:grid;gap:6px;padding:2px 8px 8px 36px;}',
+      '.fsx-judgement-row{display:grid;grid-template-columns:76px minmax(0,1fr);gap:8px;min-width:0;}',
+      '.fsx-judgement-row dt{margin:0;color:var(--fsx-j-muted);}',
+      '.fsx-judgement-row dd{margin:0;overflow-wrap:break-word;min-width:0;}',
+      '.fsx-judgement-output{white-space:pre-wrap;overflow-wrap:break-word;}',
+      '.fsx-judgement-output--error{color:var(--fsx-j-err);}',
+      '@media (prefers-reduced-motion:reduce){.fsx-judgement *{transition:none !important;animation:none !important;}}',
+    ];
+
+    /** 全局一次注入工具行样式（幂等、不随面板卸载移除）；无 document 时安全空操作。 */
+    function ensureJudgementStyle() {
+      try {
+        if (typeof document === 'undefined' || document === null || !document.head
+          || typeof document.createElement !== 'function') return;
+        if (typeof document.getElementById === 'function'
+          && document.getElementById(JUDGEMENT_STYLE_ID) !== null) return;
+        var style = document.createElement('style');
+        style.id = JUDGEMENT_STYLE_ID;
+        if (typeof style.setAttribute === 'function') style.setAttribute('data-plugin', ENTRY);
+        style.textContent = JUDGEMENT_CSS.join('\n');
+        document.head.appendChild(style);
+      } catch (error) {
+        // 样式注入失败不能阻断 apply；工具行仍以无样式文本呈现。
+      }
+    }
+    PANEL_CSS += '\n' + JUDGEMENT_CSS.join('\n');
+
     function useInjectedStyle() {
       React.useEffect(function () {
         if (typeof document === 'undefined' || document === null) return undefined;
@@ -790,6 +973,67 @@ window.__ModuleLoader__.load({
           if (node !== null && node.parentNode !== null) node.parentNode.removeChild(node);
         };
       }, []);
+    }
+
+    // ------------------------------------------------------------------
+    // dispatch_judgement 工具行（tool.call.toolview keyed 视图）
+    // ------------------------------------------------------------------
+
+    function judgementRow(label, value, extraClass) {
+      return h('div', { className: 'fsx-judgement-row' },
+        h('dt', null, label),
+        h('dd', { className: extraClass || undefined }, value));
+    }
+
+    /**
+     * Lead「先判断」工具调用行：props 为 ToolCallOwnerProps（phase/block/toolName 等）。
+     * 渲染一律经 judgementRowModel 解析（与 __test 同一函数）；preparing 不展开、
+     * start/result 展示参数摘要，可折叠查看任务类型 / 路径 / 理由 / 结果。
+     */
+    function DispatchJudgementRow(props) {
+      var expandedState = React.useState(false);
+      var expanded = expandedState[0] === true;
+      var setExpanded = expandedState[1];
+      var phase = isObject(props) && nonEmptyString(props.phase) ? props.phase : 'preparing';
+      var model = judgementRowModel(props);
+      var rows = [];
+      if (nonEmptyString(model.taskType)) rows.push(judgementRow('任务类型', model.taskType));
+      if (nonEmptyString(model.path)) rows.push(judgementRow('选择的路径', model.path));
+      if (nonEmptyString(model.reason)) rows.push(judgementRow('理由', model.reason));
+      if (nonEmptyString(model.output)) {
+        rows.push(judgementRow('结果', model.output,
+          model.state === 'error' ? 'fsx-judgement-output fsx-judgement-output--error' : 'fsx-judgement-output'));
+      } else if (nonEmptyString(model.rawSummary)) {
+        rows.push(judgementRow('参数', model.rawSummary));
+      }
+      var expandable = phase !== 'preparing' && rows.length > 0;
+      var headProps = {
+        className: 'fsx-judgement-head',
+        type: 'button',
+        'aria-expanded': expandable ? expanded : undefined,
+        onClick: expandable && typeof setExpanded === 'function'
+          ? function () { setExpanded(function (value) { return value !== true; }); } : undefined,
+      };
+      if (!expandable) {
+        // 不可展开时不挂 button 语义：用 div 呈现同一行，避免无操作控件。
+        headProps.type = undefined;
+        headProps.onClick = undefined;
+      }
+      var headChildren = [
+        h('span', { className: 'fsx-judgement-icon', 'aria-hidden': 'true' }, '◆'),
+        h('span', { className: 'fsx-judgement-title' }, '先判断'),
+        h('span', { className: 'fsx-judgement-summary' }, phase === 'preparing' ? '判断中…' : model.summary),
+      ];
+      if (expandable) headChildren.push(h('span', { className: 'fsx-judgement-chevron', 'aria-hidden': 'true' }, '▸'));
+      var children = [h(expandable ? 'button' : 'div', headProps, headChildren)];
+      if (expandable && expanded) {
+        children.push(h('div', { className: 'fsx-judgement-body' }, rows));
+      }
+      return h('div', {
+        className: 'fsx-judgement',
+        'data-tool': 'dispatch_judgement',
+        'data-state': model.state,
+      }, children);
     }
 
     // ------------------------------------------------------------------
@@ -814,6 +1058,8 @@ window.__ModuleLoader__.load({
     }
 
     function apply(ctx) {
+      // 工具行样式全局一次注入：面板关闭时对话区仍需样式；不随面板卸载移除。
+      ensureJudgementStyle();
       var form;
       try {
         form = ctx.configForms.get(ENTRY);
@@ -1730,6 +1976,14 @@ window.__ModuleLoader__.load({
             error === '' ? null : h('p', { className: 'fsx-feedback fsx-feedback--error', role: 'alert' }, error)));
       }
 
+      // dispatch_judgement 的 keyed 工具行：宿主无 slots 时不影响既有入口注册。
+      if (ctx.slots !== null && ctx.slots !== undefined
+        && typeof ctx.slots.inject === 'function' && typeof ctx.slots.register === 'function') {
+        ctx.slots.inject('tool.call.toolview', function () {
+          return ctx.slots.register({ name: 'tool.call.toolview', key: 'dispatch_judgement' }, DispatchJudgementRow);
+        });
+      }
+
       ctx.slots.inject('main', function* () {
         yield ctx.slots.register({
           name: 'main', key: PANEL,
@@ -1807,6 +2061,7 @@ window.__ModuleLoader__.load({
         workspaceKeyOf: workspaceKeyOf,
         workspaceTitleOf: workspaceTitleOf,
         workspacesRecordOf: workspacesRecordOf,
+        judgementRowModel: judgementRowModel,
       },
     };
 

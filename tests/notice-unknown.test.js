@@ -37,8 +37,8 @@ const NEGATIVE_ASSERTION = /没有探测到委派工具|没有委派能力|未�
 const DISPATCH_INSTRUCTION = /再在单轮内并行 subagent 拉起|用 list_agents 记下成员名/
 /** 命令 notice 的固定前缀，用来证明 notice 真的投递了、不是空串。 */
 const NOTICE_PREFIX = /^\[?【强制委派提醒】/
-/** 公屏判断要求：正面档 notice 必须要求把【先判断】结果与理由写在可见回复正文，不只在内部思考里。 */
-const PUBLIC_JUDGEMENT = /公屏[\s\S]{0,80}可见[\s\S]{0,120}(结果与理由|结果.*理由)[\s\S]{0,80}任务类型[\s\S]{0,40}选择的路径[\s\S]{0,40}不要只写在内部思考/
+/** dispatch_judgement 要求：就绪的正面档 notice 必须先调用该工具以工具调用 UI 呈现，不写可见回复正文纯文本、不只写在内部思考里。 */
+const DISPATCH_JUDGEMENT_REQUIREMENT = /dispatch_judgement[\s\S]{0,160}工具调用 UI[\s\S]{0,120}不要写成可见回复正文的纯文本[\s\S]{0,80}不要只写在内部思考里/
 
 /** 探测降级 warn 的语义族（不是全部 warn）。 */
 const isProbeFallbackWarning = (message) =>
@@ -59,16 +59,20 @@ const STANDARD_NAMES = [
 ]
 const NONE_NAMES = ['bash', 'read', 'write', 'edit', 'web_search']
 
-/** tools 服务替身：记录 definitions 实参，按给定名字返回清单。 */
-function makeTools(names) {
+/** tools 服务替身：记录 definitions 实参，按给定名字返回清单；withRegister 时再提供 register 捕获（就绪夹具）。 */
+function makeTools(names, { withRegister = false } = {}) {
   const calls = []
-  return {
+  const registeredTools = []
+  const tools = {
     calls,
+    registeredTools,
     definitions(scope, toolSet) {
       calls.push({ scope, toolSet })
       return names.map((name) => ({ name }))
     },
   }
+  if (withRegister) tools.register = (definition) => { registeredTools.push(definition) }
+  return tools
 }
 
 /** definitions 恒抛错的 tools 服务替身（D-10 抛错支）。 */
@@ -214,7 +218,9 @@ test('N1) 命令先于任何探测（section 未装配、无工具调用）→ n
 
   assert.match(text, NEUTRAL_CAPS, `N1：未确认必须说「真实工具面尚未确认」。实际：${text}`)
   assert.match(text, NEUTRAL_DEFER, `N1：未确认必须把能力判断让给同轮 section。实际：${text}`)
-  assert.doesNotMatch(text, PUBLIC_JUDGEMENT, `N1：能力未确认时不得预先下达公屏判断要求（能力判断让给 section）。实际：${text}`)
+  assert.doesNotMatch(text, DISPATCH_JUDGEMENT_REQUIREMENT, `N1：能力未确认时不得预先下达 dispatch_judgement 判断要求（能力判断让给 section）。实际：${text}`)
+  assert.doesNotMatch(text, /dispatch_judgement/, `N1：未确认且无 register 时 notice 不得点名 dispatch_judgement。实际：${text}`)
+  assert.doesNotMatch(text, /公屏/, `N1：未确认时不得要求写公屏。实际：${text}`)
   assert.doesNotMatch(text, POSITIVE_COMMAND, `N1：能力未确认时不得出现「必须委派」类正面命令。实际：${text}`)
   assert.doesNotMatch(text, NEGATIVE_ASSERTION, `N1：能力未确认时不得断言「没有委派工具 / 直接执行即可」。实际：${text}`)
 
@@ -255,11 +261,14 @@ test('N2) 探测成功后按档分文案：team / standard 必须正面、none �
       assert.match(text, POSITIVE_COMMAND, `${label}：非 none 档必须给出正面委派命令（与 N1 的中性句互斥）。实际：${text}`)
       assert.doesNotMatch(text, NEGATIVE_ASSERTION, `${label}：探测到委派工具却断言「没有委派能力」= 自相矛盾。实际：${text}`)
       assert.match(section, DISPATCH_INSTRUCTION, `${label}：非 none 档 section 必须含派发指引。实际：${section.slice(0, 300)}`)
-      assert.match(text, PUBLIC_JUDGEMENT, `${label}：正面档 notice 必须要求把【先判断】结果与理由写在公屏（可见回复正文）。实际：${text}`)
+      // 本用例 makeTools 无 register → 两工具未注册、ready=false：正面档 notice 正确地不点名 dispatch_judgement，也不保留旧公屏要求。
+      assert.doesNotMatch(text, /dispatch_judgement/, `${label}：无 register 时 notice 不得点名 dispatch_judgement（未就绪）。实际：${text}`)
+      assert.doesNotMatch(text, /公屏/, `${label}：无 register 时 notice 不得要求写公屏。实际：${text}`)
     } else {
       assert.match(text, NEGATIVE_ASSERTION, `${label}：none 档必须明确「未检测到委派工具 / 直接执行」。实际：${text}`)
       assert.doesNotMatch(text, POSITIVE_COMMAND, `${label}：none 档再命令「必须委派」就是同轮两条打架的指令。实际：${text}`)
-      assert.doesNotMatch(text, PUBLIC_JUDGEMENT, `${label}：none 档直说直接执行，不得再要求先写【先判断】结果（矛盾指令）。实际：${text}`)
+      assert.doesNotMatch(text, DISPATCH_JUDGEMENT_REQUIREMENT, `${label}：none 档直说直接执行，不得再要求先调用 dispatch_judgement（矛盾指令）。实际：${text}`)
+      assert.doesNotMatch(text, /dispatch_judgement|公屏/, `${label}：none 档不得点名 dispatch_judgement 或要求写公屏。实际：${text}`)
     }
   }
 
@@ -278,6 +287,39 @@ test('N2) 探测成功后按档分文案：team / standard 必须正面、none �
     assert.doesNotMatch(text, NEUTRAL_CAPS, `${label}：中性句只属于「未确认」这一档，探测成功后不得复用。实际：${text}`)
     assert.notEqual(text, unknownNotice, `${label}：探测成功后的 notice 必须与「未确认」中性句不同`)
   }
+})
+
+// ── 用例 2b：带 tools.register 的 ready 夹具：非 none 档 notice 点名 dispatch_judgement；none 档仍不点名 ──
+test('N2b) ready 夹具（register 成功）：非 none 档 notice 要求先调用 dispatch_judgement 以工具调用 UI 呈现；none 档不点名', () => {
+  const cases = [
+    { label: 'ready team 档', names: TEAM_NAMES, expect: 'positive' },
+    { label: 'ready standard 档', names: STANDARD_NAMES, expect: 'positive' },
+    { label: 'ready none 档', names: NONE_NAMES, expect: 'negative' },
+  ]
+  const positiveTexts = []
+  for (const { label, names, expect } of cases) {
+    const tools = makeTools(names, { withRegister: true })
+    const f = fixture({ tools })
+    assert.deepEqual(tools.registeredTools.map((tool) => tool?.name), ['self_work_intent', 'dispatch_judgement'],
+      `${label}：register 成功时必须恰好注册两个 Lead 工具，实际：${JSON.stringify(tools.registeredTools.map((tool) => tool?.name))}`)
+    assert.deepEqual(f.warnings, [], `${label}：注册成功不得产生 warn，实际：${JSON.stringify(f.warnings)}`)
+    const section = sectionText(f, { names, id: `ts-ready-${label}` })
+    const text = assertSingleNotice(runCommand(f, 'on'), label)
+    assert.doesNotMatch(text, NEUTRAL_CAPS, `${label}：探测成功后 notice 不得用中性句。实际：${text}`)
+    assert.doesNotMatch(section, /公屏/, `${label}：就绪 section 不得再要求写公屏。实际：${section.slice(0, 300)}`)
+    if (expect === 'positive') {
+      positiveTexts.push(text)
+      assert.match(text, DISPATCH_JUDGEMENT_REQUIREMENT, `${label}：ready 正面档 notice 必须点名 dispatch_judgement + 工具调用 UI + 禁止纯文本/内部思考。实际：${text}`)
+      assert.ok(text.includes('task_type') && text.includes('path') && text.includes('reason'), `${label}：ready notice 必须点名三个字段。实际：${text}`)
+      assert.doesNotMatch(text, /公屏/, `${label}：ready notice 不得要求写公屏。实际：${text}`)
+    } else {
+      assert.match(text, NEGATIVE_ASSERTION, `${label}：none 档必须否定。实际：${text}`)
+      assert.doesNotMatch(text, /dispatch_judgement/, `${label}：none 档即使工具已注册也不得点名 dispatch_judgement（与直接执行矛盾）。实际：${text}`)
+      assert.doesNotMatch(text, /公屏/, `${label}：none 档不得要求写公屏。实际：${text}`)
+    }
+  }
+  assert.equal(positiveTexts.length, 2)
+  assert.equal(positiveTexts[1], positiveTexts[0], 'team 与 standard 同为非 none ready 档，notice 必须同一份')
 })
 
 // ── 用例 3：definitions 抛错支也必须按 toolSet 缓存降级结果（D-10）────────────────────────────────

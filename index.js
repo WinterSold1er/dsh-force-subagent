@@ -900,7 +900,7 @@ const leadNudge = (caps, optOutReady = false) => {
     return '本会话已启用 Agent-Team 强制委派提示（/using-agent-team off 可关闭），但本会话没有探测到委派工具（subagent / subagent_fork 都不可用）：没有委派能力，直接执行任务即可，不要声称已派发成员，也不要调用不存在的委派工具。若宿主本应提供委派能力，检查 subagent 服务是否加载与派发深度上限（maxDepth）；门禁只做提醒、不阻断任何工具调用。'
   }
   const parts = ['本会话已启用 Agent-Team 强制委派提示（/using-agent-team off 可关闭）。Lead：不要独自完成整个任务；']
-  parts.push(`【先判断：自己先调研还是直接派发】收到任务后，在调用任何工具前先按下面顺序逐项判断、再行动（有步骤、有条理地思考后再做判断）：① 任务本身是否属于调研 / 排查 / 对比 / 评估 / 资料检索 / 技术咨询？是 → 必须把工作拆成子任务交给 subagents 去做，你不先自行调研。② 不是调研类（实现、修改、配置、部署、修复等）→ 再判断：为拆出互不依赖的小任务并写清范围，你还缺哪些关键信息（模块边界 / 现有实现 / 写范围 / 依赖）？你先做少量定向调研能否显著帮助更好地拆分与编排 subagents？能 → 只做编排必需的最小范围调研（不顺手把任务做完），随后立即派发；不能 → 直接派发。${optOutReady ? `③ 只有第 ② 步得出「需要」时才可调用 ${SELF_WORK_TOOL}（reason 写明：任务类型、缺少的编排信息、自查范围、自查后如何拆分派发），本段提醒关闭（下一条真人消息后自动恢复）；调研类任务不得调用 ${SELF_WORK_TOOL}。` : '③ 若选择自己先调研，只做编排必需的最小范围调研，随后立即派发；调研类任务不得自己先调研。'}以上【先判断】三步逐项过完再行动。判断完成后、调用任何工具前，必须先在公屏（发给用户的可见回复正文）用简短几句写出【先判断】的结果与理由：任务类型 + 选择的路径（拆成子任务派发 / 先做最小范围调研再派发 / 直接派发等）+ 为什么这样判断；不要只写在内部思考里。`)
+  parts.push(`【先判断：自己先调研还是直接派发】收到任务后，在调用任何工具前先按下面顺序逐项判断、再行动（有步骤、有条理地思考后再做判断）：① 任务本身是否属于调研 / 排查 / 对比 / 评估 / 资料检索 / 技术咨询？是 → 必须把工作拆成子任务交给 subagents 去做，你不先自行调研。② 不是调研类（实现、修改、配置、部署、修复等）→ 再判断：为拆出互不依赖的小任务并写清范围，你还缺哪些关键信息（模块边界 / 现有实现 / 写范围 / 依赖）？你先做少量定向调研能否显著帮助更好地拆分与编排 subagents？能 → 只做编排必需的最小范围调研（不顺手把任务做完），随后立即派发；不能 → 直接派发。${optOutReady ? `③ 只有第 ② 步得出「需要」时才可调用 ${SELF_WORK_TOOL}（reason 写明：任务类型、缺少的编排信息、自查范围、自查后如何拆分派发），本段提醒关闭（下一条真人消息后自动恢复）；调研类任务不得调用 ${SELF_WORK_TOOL}。` : '③ 若选择自己先调研，只做编排必需的最小范围调研，随后立即派发；调研类任务不得自己先调研。'}以上【先判断】三步逐项过完再行动。${optOutReady ? '三步【先判断】逐项过完后、在调用任何其他工具之前，必须先调用 dispatch_judgement 工具（task_type / path / reason）声明【先判断】的结果与理由，以工具调用 UI 呈现给用户；不要写成可见回复正文的纯文本，也不要只写在内部思考里。' : ''}`)
   parts.push(`${planningHint(caps)}，`)
   parts.push(`${dispatchHint(caps)}；`)
   parts.push('开发类任务中审查代码的成员 / 子代理建议命名为 reviewer（如 name: "reviewer"）；只有纯"瞪眼"分析型的子代理（只读代码、看 diff、纯推理找问题，不跑命令、不复现、不改文件）才命名为 reviewer / reviewer-1 / *-reviewer 以分配审查代码模型；要跑命令、复现、抓日志、跑测试、连服务调试或改代码的实操型排查，以及实现任务开工前的勘察 / 摸底，一律用普通命名（worker-1、debugger、investigator 等）走预设成员 / 子代理模型；严禁把整支队伍统一命名 reviewer。无 name 的 workflow 等纯分析型任务以「代码审查:」「代码审计:」这类明确的分析型前缀命名 label。')
@@ -978,21 +978,23 @@ const TASK_PREFIX = '\n\n本会话任务（/using-agent-team 下达，持续有�
  *   既不承诺「能委派 / 必须委派」，也不断言「没有委派工具」，把能力判断让给同轮随后装配的 section，
  *   同轮两条指令因此不可能互相矛盾；
  * - 探测成功才按 none / 非 none 分档：none 才否定，非 none 才要求委派。
+ * - dispatch_judgement 提示只在工具真正注册成功（ready，两个 Lead 工具共用 optOutToolReady）且非 none 档时出现；
+ *   未就绪时不点名该工具、不保留旧正文要求，none 档也不加（与「直接执行」矛盾）。
  */
-const leadClause = (caps) => (caps === undefined || caps.probed !== true
+const leadClause = (caps, ready = false) => (caps === undefined || caps.probed !== true
   ? '本会话已开启 Agent-Team 强制委派提示；本会话的真实工具面尚未确认，是否具备委派能力以本轮系统提示的 Agent-Team 段为准。'
   : delegationTier(caps) === 'none'
     ? '但本会话未检测到委派工具，强制委派提示不生效：没有委派能力，直接执行任务即可，不要声称已派发成员（本会话真实工具面见系统提示的 Agent-Team 段）。'
-    : '你是 Lead：只做架构、拆解、调度、仲裁与最终验收；实现与测试（以及找问题 / 排查类工作）必须委派——只有纯"瞪眼"分析型的排查子代理（只读代码推理，不跑命令、不复现、不改文件）才命名为 reviewer（如 name: "reviewer" / "reviewer-1"）以分配审查代码模型；要动手的实操型排查用普通命名走预设成员 / 子代理模型，实现任务开工前的勘察 / 摸底同样走预设模型；决策口径：任务本身是调研/排查/对比/评估类必须派发 subagents，非调研类任务若你少量定向自查能显著帮助更好编排，可按系统提示【先判断】步骤先做最小范围调研再派发（本会话真实可用的委派工具见系统提示的 Agent-Team 段）。判断完成后、调用任何工具前，先在公屏（发给用户的可见回复正文）简短写出【先判断】的结果与理由（任务类型 + 选择的路径 + 为什么），不要只写在内部思考里。')
+    : `你是 Lead：只做架构、拆解、调度、仲裁与最终验收；实现与测试（以及找问题 / 排查类工作）必须委派——只有纯"瞪眼"分析型的排查子代理（只读代码推理，不跑命令、不复现、不改文件）才命名为 reviewer（如 name: "reviewer" / "reviewer-1"）以分配审查代码模型；要动手的实操型排查用普通命名走预设成员 / 子代理模型，实现任务开工前的勘察 / 摸底同样走预设模型；决策口径：任务本身是调研/排查/对比/评估类必须派发 subagents，非调研类任务若你少量定向自查能显著帮助更好编排，可按系统提示【先判断】步骤先做最小范围调研再派发（本会话真实可用的委派工具见系统提示的 Agent-Team 段）。${ready ? '三步【先判断】逐项过完后、在调用任何其他工具之前，必须先调用 dispatch_judgement 工具（task_type / path / reason）声明【先判断】的结果与理由，以工具调用 UI 呈现给用户；不要写成可见回复正文的纯文本，也不要只写在内部思考里。' : ''}`)
 
-const ENABLED_REMINDER = (caps) => `【强制委派提醒】用户通过 /using-agent-team 开启本会话的 Agent-Team 强制委派（持续到 /using-agent-team off）。${leadClause(caps)}`
-const ENABLED_TASK_REMINDER = (task, caps) => `【强制委派提醒】用户通过 /using-agent-team 开启本会话的 Agent-Team 强制委派，并下达任务（本会话持续有效，/using-agent-team off 关闭）：\n${task}\n${leadClause(caps)}`
+const ENABLED_REMINDER = (caps, ready = false) => `【强制委派提醒】用户通过 /using-agent-team 开启本会话的 Agent-Team 强制委派（持续到 /using-agent-team off）。${leadClause(caps, ready)}`
+const ENABLED_TASK_REMINDER = (task, caps, ready = false) => `【强制委派提醒】用户通过 /using-agent-team 开启本会话的 Agent-Team 强制委派，并下达任务（本会话持续有效，/using-agent-team off 关闭）：\n${task}\n${leadClause(caps, ready)}`
 const DISABLED_REMINDER = '【强制委派提醒已关闭】用户执行 /using-agent-team off：本会话不再强制委派，按普通方式处理。'
 
-const reminderText = (state, caps) =>
+const reminderText = (state, caps, ready = false) =>
   !state.enabled ? DISABLED_REMINDER
-    : state.task === undefined ? ENABLED_REMINDER(caps)
-      : ENABLED_TASK_REMINDER(state.task, caps)
+    : state.task === undefined ? ENABLED_REMINDER(caps, ready)
+      : ENABLED_TASK_REMINDER(state.task, caps, ready)
 
 const summaryText = (state) =>
   !state.enabled ? '已关闭强制委派'
@@ -1004,12 +1006,12 @@ const resultText = (state) =>
     : state.task === undefined ? '已开启 Agent-Team 强制委派提醒。用 /using-agent-team off 关闭。'
       : '已开启 Agent-Team 强制委派，任务已转交给模型。用 /using-agent-team off 关闭。'
 
-/** 模型可见提醒消息（UserMessage 形态）：宿主 UI 按 source.kind/form 归类为 notice。caps 是本会话最近一次能力快照，notice 按它分档。 */
-function buildNotice(state, caps) {
+/** 模型可见提醒消息（UserMessage 形态）：宿主 UI 按 source.kind/form 归类为 notice。caps 是本会话最近一次能力快照，notice 按它分档；ready 是两个 Lead 工具是否都注册成功（optOutToolReady），只在就绪时点名 dispatch_judgement。 */
+function buildNotice(state, caps, ready = false) {
   return {
     id: randomUUID(),
     role: 'user',
-    content: [{ type: 'text', text: reminderText(state, caps) }],
+    content: [{ type: 'text', text: reminderText(state, caps, ready) }],
     source: { kind: 'force-subagent', form: 'notice', summary: summaryText(state) },
   }
 }
@@ -1040,10 +1042,20 @@ const GATE_REMIND_EVERY = 3
 const SELF_WORK_TOOL = 'self_work_intent'
 
 /**
+ * dispatch_judgement：Lead 在调用任何其他工具前声明【先判断】结果与理由的工具
+ * （注册与 execute 见 apply 内，紧随 self_work_intent 同一注册块）。
+ * 语义：三步【先判断】逐项过完后以工具调用 UI 呈现 task_type / path / reason，
+ * 不写成可见回复正文的纯文本；不关闭提醒、不消耗门禁计数（与 self_work_intent 共用 optOutToolReady 就绪标志）。
+ * rc.1 的 tools.register 没有 when 谓词，工具全局可见（已知取舍），成员调用由 execute 拒绝。
+ */
+const JUDGEMENT_TOOL = 'dispatch_judgement'
+
+/**
  * 编排动作：只放行「派发 / 调度 / 看板 / 提问」这类不直接干活的工具，Lead 与成员调用都不提醒。
  * 只列 rc.2 真实存在的名字（rc.1 的成员生命周期工具在 rc.2 已不存在，不再列）。
  * team_task_* 的可用性由探测结果决定（见 isOrchestrationTool），不在静态集合里无条件放行。
  * self_work_intent 也在集合里：编排型自查声明（调研类任务不得调用）本身不触发提醒，也不被当成「亲自下场」。
+ * dispatch_judgement 同理：【先判断】声明本身不触发提醒、不消耗受门禁计数，也不被当成「亲自下场」。
  */
 const ORCHESTRATION_TOOLS = new Set([
   'subagent',
@@ -1057,6 +1069,7 @@ const ORCHESTRATION_TOOLS = new Set([
   'ask_user_question',
   'skill',
   SELF_WORK_TOOL,
+  JUDGEMENT_TOOL,
 ])
 
 /** 只读校验工具（设计 §3.1「有条件豁免」）：本轮已派发成员后，Lead 用它们校验产物不再提醒。 */
@@ -1148,8 +1161,9 @@ const leadGateToolCategory = (tool) => {
  * 第三种（探测不到任何委派工具）直说没有委派能力、直接执行——不教不存在的工具，也不静默。
  * 各分支都带本段受门禁调用计数（本段第 N 次）与重提醒口径（首次命中立即提醒，之后每累计
  * GATE_REMIND_EVERY 次受门禁调用再提醒一次）；optOutReady 时追加 self_work_intent 声明提示，
- * 否则文案不出现该工具名。具备委派工具的分支（插话 / 已派发 / 未派发）还要求把【先判断】
- * 的结果与理由写在公屏（可见回复正文）而非只在内部思考里；none 档不加此句，避免与「直接执行」矛盾。
+ * 否则文案不出现该工具名。具备委派工具且两 Lead 工具已注册成功（optOutReady）时，分支（插话 / 已派发 /
+ * 未派发）还要求先调用 dispatch_judgement 声明【先判断】的结果与理由（工具调用 UI 呈现，不写正文纯文本）；
+ * 未就绪或 none 档不加此句（未就绪不点名工具、none 档与「直接执行」矛盾）。
  */
 const leadGateReminder = (caps, tool, dispatched, humanMessages = 0, count = 1, optOutReady = false) => {
   const category = leadGateToolCategory(tool)
@@ -1157,22 +1171,23 @@ const leadGateReminder = (caps, tool, dispatched, humanMessages = 0, count = 1, 
   const optOutHint = optOutReady
     ? `若任务本身不是调研/排查/对比/评估类、且你少量定向调研能显著帮助更好编排 subagents，按系统提示【先判断】步骤判断后可调用 ${SELF_WORK_TOOL}（写明 reason）关闭本段提醒（下一条真人消息后自动恢复）；调研类任务必须派发 subagents，不得调用 ${SELF_WORK_TOOL}。`
     : ''
-  // 公屏判断要求只在具备委派工具时适用：none 档直说「直接执行」，再要求先写【先判断】结果就是矛盾指令。
-  const publicJudgement = delegationTier(caps) === 'none'
+  // dispatch_judgement 提示只在具备委派工具且工具已注册成功时适用：none 档直说「直接执行」，
+  // 再要求先声明【先判断】结果就是矛盾指令；未就绪时文案不得点名该工具，也不保留旧正文要求。
+  const judgementInstruction = delegationTier(caps) === 'none' || !optOutReady
     ? ''
-    : '判断完成后、调用任何工具前，先在公屏（发给用户的可见回复正文）简短写出【先判断】的结果与理由（任务类型 + 选择的路径 + 为什么），不要只写在内部思考里。'
+    : '三步【先判断】逐项过完后、在调用任何其他工具之前，必须先调用 dispatch_judgement 工具（task_type / path / reason）声明【先判断】的结果与理由，以工具调用 UI 呈现给用户；不要写成可见回复正文的纯文本，也不要只写在内部思考里。'
   // 插话变体（本轮中途又有一条真人新指令，N > 1）：提醒必须点明「重新判断新指令」，
   // 不能复用「本轮还没有派发成员」这类按轮生效的旧表述——插话时那句话可能已不成立。
   if (humanMessages > 1) {
-    return `[team-gate] 提醒：用户在本轮中途又插话了一条新指令，请先判断这条新指令是否需要重新派发成员——需要就立即派发；若只是补充信息则用 read / grep / glob 校验。当前${category}「${tool}」仍会照常执行，本段第 ${count} 次受门禁调用（插话后重新计数）。本次调用已放行；${cadence}，插话后或新的 turn 开始后会再提醒一次。${publicJudgement}${optOutHint}`
+    return `[team-gate] 提醒：用户在本轮中途又插话了一条新指令，请先判断这条新指令是否需要重新派发成员——需要就立即派发；若只是补充信息则用 read / grep / glob 校验。当前${category}「${tool}」仍会照常执行，本段第 ${count} 次受门禁调用（插话后重新计数）。本次调用已放行；${cadence}，插话后或新的 turn 开始后会再提醒一次。${judgementInstruction}${optOutHint}`
   }
   if (delegationTier(caps) === 'none') {
     return `[team-gate] 提醒：本会话没有探测到委派工具（subagent / subagent_fork 都不可用），无法派发成员，${category}「${tool}」由你直接执行，本段第 ${count} 次受门禁调用。本次调用已放行；${cadence}，用户插话后或新的 turn 开始后会再提醒一次。若宿主本应提供委派能力，请检查 subagent 服务与派发深度上限（maxDepth）。${optOutHint}`
   }
   if (dispatched) {
-    return `[team-gate] 提醒：本轮已派发成员，但你仍在亲自执行${category}「${tool}」，本段第 ${count} 次受门禁调用——派发不等于放手：实现、排查与执行必须由成员完成（只有纯"瞪眼"分析型排查子代理命名为 reviewer 走审查代码模型；要跑命令、复现、抓日志、跑测试、改代码的实操型排查与开工前勘察 / 摸底走预设成员 / 子代理模型），Lead 只做拆分、派发、合并与校验。本次调用已放行；${cadence}，用户插话后或新的 turn 开始后会再提醒一次。${publicJudgement}${optOutHint}`
+    return `[team-gate] 提醒：本轮已派发成员，但你仍在亲自执行${category}「${tool}」，本段第 ${count} 次受门禁调用——派发不等于放手：实现、排查与执行必须由成员完成（只有纯"瞪眼"分析型排查子代理命名为 reviewer 走审查代码模型；要跑命令、复现、抓日志、跑测试、改代码的实操型排查与开工前勘察 / 摸底走预设成员 / 子代理模型），Lead 只做拆分、派发、合并与校验。本次调用已放行；${cadence}，用户插话后或新的 turn 开始后会再提醒一次。${judgementInstruction}${optOutHint}`
   }
-  return `[team-gate] 提醒：本轮还没有派发成员，${category}「${tool}」仍会照常执行，本段第 ${count} 次受门禁调用。正确做法：${planningHint(caps)}，${dispatchHint(caps)}；Lead 只做拆分、派发、合并与校验。本次调用已放行；${cadence}，用户插话后或新的 turn 开始后会再提醒一次。${publicJudgement}${optOutHint}`
+  return `[team-gate] 提醒：本轮还没有派发成员，${category}「${tool}」仍会照常执行，本段第 ${count} 次受门禁调用。正确做法：${planningHint(caps)}，${dispatchHint(caps)}；Lead 只做拆分、派发、合并与校验。本次调用已放行；${cadence}，用户插话后或新的 turn 开始后会再提醒一次。${judgementInstruction}${optOutHint}`
 }
 
 /** wait_agent 空转提醒：点名当前真实存在的处理入口（看板 / 任务板）。 */
@@ -1780,7 +1795,8 @@ export function apply(ctx, config = {}) {
    *   pre-dispatch / post-dispatch 独立计数，新 turn 或真人插话（turnStart / 条数变化）→ key 变化自然从 1 重新计数；
  * - selfWorkSegments：session → { segmentKey, reason, at }，本段编排型自查声明（调研类任务不得调用）；
    *   segmentKey = `${turnStart}:${humanMessageCount}`，下一条真人消息或新 turn 后 segmentKey 不再匹配 → 自动恢复提醒；
-   * - optOutToolReady：self_work_intent 是否注册成功；false 时提醒与 nudge 文案不出现该工具名。
+   * - optOutToolReady：self_work_intent 与 dispatch_judgement 是否都注册成功（两个 register 都成功才置 true）；
+   *   false 时提醒与 nudge / notice 文案不出现这两个工具名（降级 / 抛错时均不点名）。
    */
   const gateCounts = new WeakMap()
   const selfWorkSegments = new WeakMap()
@@ -2311,12 +2327,15 @@ export function apply(ctx, config = {}) {
   installTeamMemberRoute(ctx.get('subagents'))
 
   /**
+   * self_work_intent + dispatch_judgement：两个 Lead 专用工具在同一注册块里紧邻注册（后者紧随前者）。
    * self_work_intent：Lead 显式声明「本段做编排型自查（按系统提示【先判断】步骤逐项判断后，
    * 少量定向调研再派发）」，关闭本段 [team-gate] 提醒；工具调用落在会话事件流里可审计，下一条真人消息或新 turn 自动恢复提醒。
+   * dispatch_judgement：Lead 在调用任何其他工具前声明【先判断】的结果与理由（task_type / path / reason），
+   * 以工具调用 UI 呈现给用户，不写成可见回复正文的纯文本；无关闭提醒副作用（关闭提醒仍只由 self_work_intent 负责）。
    * 降级链（设计 §2）：tools 服务或 register 缺失 → 静默降级——产品理由：正常宿主 inject 已声明 tools，
    * tools 缺失时能力探测路径（capabilitiesFor → noteToolProbeFallback）本身已 warn-once 可观测；register 缺失
-   * 仅出现在降级 / 精简夹具，register 抛错仍 warn 一次（见下方 catch），此处再 warn 只是重复同一事实。
-   * optOutToolReady 保持 false → 提醒与 nudge 文案不出现该工具名。
+   * 仅出现在降级 / 精简夹具，两个工具都不注册、不新增 warn；register 抛错仍 warn 一次（见下方 catch），此处再 warn 只是重复同一事实。
+   * optOutToolReady 只能在两个 register 都成功后置 true；保持 false → 提醒与 nudge / notice 文案不出现这两个工具名。
    * execute 永不抛错：全部异常收敛为 ok:false 文案（不空 catch 吞错不给用户信息）。
    */
   const toolsSvc = typeof ctx.get === 'function' ? ctx.get('tools') : undefined
@@ -2376,9 +2395,60 @@ export function apply(ctx, config = {}) {
           }
         },
       })
+      toolsSvc.register({
+        name: JUDGEMENT_TOOL,
+        description: 'Lead 专用：在调用任何其他工具之前声明【先判断】的结果与理由（任务类型、选择的路径、为什么），以工具调用 UI 呈现给用户，不要写成可见回复正文的纯文本，也不要只写在内部思考里。【先判断】政策：调研 / 排查 / 对比 / 评估 / 资料检索 / 技术咨询类任务必须派发 subagents；非调研类任务仅当少量定向自查显著有助编排时才先做最小范围自查再派发；需要最小范围自查时另调 self_work_intent 关闭本段提醒。成员调用无效。',
+        parameters: {
+          type: 'object',
+          properties: {
+            task_type: { type: 'string', minLength: 1, description: '任务类型：写明任务本身属于调研 / 排查 / 对比 / 评估 / 资料检索 / 技术咨询等调研类，还是实现 / 修改 / 配置 / 部署 / 修复等非调研类。' },
+            path: { type: 'string', minLength: 1, description: '选择的路径（拆成子任务派发 / 先做最小范围调研再派发 / 直接派发 / 无需委派直接执行 等）：写明三步【先判断】逐项过完后选定的行动路径。' },
+            reason: { type: 'string', minLength: 1, description: '为什么这样判断（简短理由）：写明得出该任务类型与路径的简短理由。' },
+          },
+          required: ['task_type', 'path', 'reason'],
+          additionalProperties: false,
+        },
+        output: {
+          schema: { type: 'object', properties: { ok: { type: 'boolean' }, message: { type: 'string' } }, required: ['ok', 'message'], additionalProperties: false },
+          render(_args, value) {
+            return [{ type: 'text', text: String(value?.message ?? '') }]
+          },
+        },
+        execute(args, exec) {
+          try {
+            const taskType = typeof args?.task_type === 'string' ? args.task_type.trim() : ''
+            const path = typeof args?.path === 'string' ? args.path.trim() : ''
+            const reason = typeof args?.reason === 'string' ? args.reason.trim() : ''
+            if (taskType === '' || path === '' || reason === '') {
+              return { ok: false, message: 'dispatch_judgement 需要非空的 task_type、path、reason：请写明任务类型、选择的路径与为什么这样判断。' }
+            }
+            const agent = exec?.agent
+            const session = agent?.session
+            if (session === undefined || session === null) {
+              return { ok: false, message: 'dispatch_judgement 无法定位当前会话（exec.agent.session 缺失），本次未记录【先判断】。' }
+            }
+            const depth = session.header?.delegationDepth ?? 0
+            if (Number(depth) >= 1 || resolveMembership(ctx, agent)?.role === 'teammate') {
+              return { ok: false, message: 'dispatch_judgement 仅 Lead 可用：成员直接执行分到的任务，不需要声明【先判断】。' }
+            }
+            let gateEnabled
+            try {
+              gateEnabled = enabledIn(session)
+            } catch (error) {
+              return { ok: false, message: `dispatch_judgement 读取会话事件失败，本次未记录【先判断】：${error instanceof Error ? error.message : String(error)}` }
+            }
+            if (!gateEnabled) {
+              return { ok: false, message: '当前会话未开启 Agent-Team 强制委派提示，本次未记录【先判断】。' }
+            }
+            return { ok: true, message: '已记录【先判断】——任务类型：' + taskType + '；选择的路径：' + path + '；理由：' + reason }
+          } catch (error) {
+            return { ok: false, message: `dispatch_judgement 执行失败，本次未记录【先判断】：${error instanceof Error ? error.message : String(error)}` }
+          }
+        },
+      })
       optOutToolReady = true
     } catch (error) {
-      ctx.logger?.warn?.(`[force-subagent] ${SELF_WORK_TOOL} 注册失败，本段提醒关闭通道不可用（提醒与 nudge 文案不再提该工具名）：${error instanceof Error ? error.message : String(error)}`)
+      ctx.logger?.warn?.(`[force-subagent] ${SELF_WORK_TOOL} / ${JUDGEMENT_TOOL} 注册失败，Lead 工具通道不可用（提醒与 nudge / notice 文案不再提这两个工具名）：${error instanceof Error ? error.message : String(error)}`)
     }
   }
 
@@ -2425,7 +2495,7 @@ export function apply(ctx, config = {}) {
     deliver(
       invocation?.agent,
       state.enabled && state.task !== undefined ? 'steer' : 'inject',
-      buildNotice(state, latestCaps),
+      buildNotice(state, latestCaps, optOutToolReady),
       (detail) => ctx.logger?.warn?.(`[force-subagent] ${detail}，命令仍返回成功。`),
     )
     return { kind: 'success', text: resultText(state) }
