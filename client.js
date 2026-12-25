@@ -1665,7 +1665,7 @@ window.__ModuleLoader__.load({
           h('section', { className: 'fsx-card fsx-switch-row' },
             h('div', { className: 'fsx-switch-copy' },
               h('label', { className: 'fsx-card-title', htmlFor: 'fsx-enabled' }, '启用强制委派提示（全局）'),
-              h('p', { className: 'fsx-hint' }, '全局开关：关闭后对所有工作区生效，子代理不再套用本页的模型路由；Agent-Team 提示词由 /using-agent-team 命令控制。')),
+              h('p', { className: 'fsx-hint' }, '全局开关：关闭后对所有工作区生效，子代理不再套用本页的模型路由；Agent-Team 提示词由智能体团队协作开关与 /using-agent-team 命令共同控制（已绑定同步）。')),
             h('input', {
               id: 'fsx-enabled', className: 'fsx-checkbox', type: 'checkbox',
               checked: enabled === true, disabled: globalsEditable !== true,

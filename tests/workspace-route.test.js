@@ -1,13 +1,13 @@
 /**
  * 按工作区解析模型路由：workspaceKeyFor 的 5 个分支 + resolveRoute 覆盖/回退 +
- * resolveConfig 对 workspaces 的规范化。
+ * resolveConfig 对 workspaces 的规范化 + DSH 0.4 environment 目录兼容。
  * 运行：node --test tests/
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
 import {
-  workspaceKeyFor, resolveRoute, resolveConfig, DEFAULT_CONFIG, DEFAULT_ROUTE,
+  workspaceKey, workspaceKeyFor, resolveRoute, resolveConfig, DEFAULT_CONFIG, DEFAULT_ROUTE,
 } from '../index.js'
 
 const WORKSPACES = [
@@ -15,9 +15,19 @@ const WORKSPACES = [
   { id: 'ws-b', path: '/repo/b', title: 'b', sessionIds: [] },
 ]
 
-function createCtx({ list, sessions = {} } = {}) {
+function createCtx({ list, sessions = {}, environments, environmentsGetterError } = {}) {
   const warnings = []
-  const registry = list === undefined ? undefined : { list }
+  const registry = list === undefined ? undefined : {
+    list,
+    ...(environments !== undefined ? { environments } : {}),
+  }
+  if (registry !== undefined && environmentsGetterError !== undefined) {
+    Object.defineProperty(registry, 'environments', {
+      configurable: true,
+      enumerable: true,
+      get() { throw environmentsGetterError },
+    })
+  }
   const store = { get: (id) => sessions[id] }
   return {
     warnings,
@@ -93,9 +103,13 @@ test('workspaceRegistry.list 抛错：fail-open 回退全局，且同一 ctx 只
   assert.match(ctx.warnings[0], /workspaceRegistry/)
 })
 
-test('workspace.path 为空时回退 String(id) 作 key', () => {
+test('workspace.path 为空且无 defaultEnvironmentId 时回退 String(id) 作 key，并按原因 warn-once', () => {
   const ctx = createCtx({ list: () => [{ id: 'ws-x', path: '', title: 'x', sessionIds: ['s-x'] }] })
-  assert.equal(workspaceKeyFor(ctx, { id: 's-x', header: {} }), 'ws-x')
+  const session = { id: 's-x', header: {} }
+  assert.equal(workspaceKeyFor(ctx, session), 'ws-x')
+  assert.equal(workspaceKeyFor(ctx, session), 'ws-x')
+  assert.equal(ctx.warnings.length, 1, `只能 warn 一次，实际 ${ctx.warnings.length} 次`)
+  assert.match(ctx.warnings[0], /defaultEnvironmentId/)
 })
 
 test('resolveRoute：工作区条目覆盖全局路由', () => {
@@ -313,4 +327,154 @@ test('resolveRoute：工作区 reviewer 仅填 reasoningEffort（provider/model 
   const halfWarnings = warnings.filter((message) => /只配置了一半/.test(message))
   assert.equal(halfWarnings.length, 1, `仅半残工作区应告警一次，全空条目不得告警，实际：${JSON.stringify(warnings)}`)
   assert.ok(halfWarnings[0].includes('/repo/half-rev-effort'))
+})
+
+// ── DSH 0.4 兼容：Workspace 记录不再带 path，目录来自 environments.mainDirectory ──────────
+
+const WORKSPACES_04 = [
+  { id: 'ws-uuid-a', defaultEnvironmentId: 'env-a', title: 'a', sessionIds: ['s-a04'] },
+  { id: 'ws-uuid-b', defaultEnvironmentId: 'env-b', title: 'b', sessionIds: [] },
+]
+
+/** 0.4 宿主的 EnvironmentStore 最小实现：按 environmentId 返回主目录并记录调用。 */
+function environments04(directories = { 'env-a': '/repo/a', 'env-b': '/repo/b' }) {
+  const calls = []
+  return {
+    calls,
+    mainDirectory(id) {
+      calls.push(id)
+      if (!Object.prototype.hasOwnProperty.call(directories, id)) {
+        throw new Error(`unknown environment: ${id}`)
+      }
+      return directories[id]
+    },
+  }
+}
+
+test('DSH 0.4：session.id ∈ workspace.sessionIds → 经 environments.mainDirectory 解析真实路径作 key（不是 UUID）', () => {
+  const environments = environments04()
+  const ctx = createCtx({ list: () => WORKSPACES_04, environments })
+  assert.equal(workspaceKeyFor(ctx, { id: 's-a04', header: {} }), '/repo/a')
+  assert.deepEqual(environments.calls, ['env-a'])
+  assert.deepEqual(ctx.warnings, [], '正常解析不得 warn')
+})
+
+test('DSH 0.4：workspaceKey 直接调用传 registry 时解析环境目录；不传 registry 才回退 workspace id', () => {
+  const registry = { list: () => WORKSPACES_04, environments: environments04() }
+  const workspace = WORKSPACES_04[0]
+  assert.equal(workspaceKey(workspace, { registry }), '/repo/a')
+  assert.equal(workspaceKey(workspace), 'ws-uuid-a')
+  assert.equal(workspaceKey(undefined, { registry }), undefined)
+})
+
+test('DSH 0.4：parentSession 上溯命中 workspace 时同样返回 environment 真实路径', () => {
+  const environments = environments04()
+  const ctx = createCtx({
+    list: () => WORKSPACES_04,
+    environments,
+    sessions: { mid04: { id: 'mid04', header: { parentSession: 's-a04' } } },
+  })
+  assert.equal(workspaceKeyFor(ctx, { id: 'child04', header: { parentSession: 'mid04' } }), '/repo/a')
+  assert.deepEqual(ctx.warnings, [])
+})
+
+test('DSH 0.4：cwd 回退按 environments.mainDirectory 比对 workspace 目录命中，返回该真实路径而非 UUID', () => {
+  const environments = environments04()
+  const ctx = createCtx({ list: () => WORKSPACES_04, environments })
+  const session = { id: 'unregistered-04', header: { cwd: '/repo/b' } }
+  assert.equal(workspaceKeyFor(ctx, session), '/repo/b')
+  assert.ok(environments.calls.includes('env-b'), 'cwd 比对必须经 mainDirectory 解析 0.4 workspace 目录')
+  assert.deepEqual(ctx.warnings, [])
+})
+
+test('旧 path 字段优先兼容：同时有 path 与 defaultEnvironmentId 时用 path，不查 environments', () => {
+  const environments = environments04({ 'env-a': '/from-env/a' })
+  const workspaces = [
+    { id: 'ws-uuid-legacy', path: '/legacy/a', defaultEnvironmentId: 'env-a', title: 'a', sessionIds: ['s-legacy'] },
+  ]
+  const ctx = createCtx({ list: () => workspaces, environments })
+  assert.equal(workspaceKeyFor(ctx, { id: 's-legacy', header: {} }), '/legacy/a')
+  assert.equal(workspaceKey(workspaces[0], { registry: { environments } }), '/legacy/a')
+  assert.deepEqual(environments.calls, [], 'path 存在时不得调用 mainDirectory')
+  assert.deepEqual(ctx.warnings, [])
+})
+
+test('path 为空时不直接认 UUID：有 defaultEnvironmentId 时继续经 environments 解析目录', () => {
+  const environments = environments04()
+  const workspaces = [
+    { id: 'ws-uuid-empty-path', path: '', defaultEnvironmentId: 'env-a', title: 'a', sessionIds: ['s-empty-path'] },
+  ]
+  const ctx = createCtx({ list: () => workspaces, environments })
+  assert.equal(workspaceKeyFor(ctx, { id: 's-empty-path', header: {} }), '/repo/a')
+  assert.deepEqual(ctx.warnings, [])
+})
+
+test('DSH 0.4：registry 缺 environments 时 fail-open 回退 UUID，cwd 仍可用，并按原因 warn-once', () => {
+  const workspaces = [
+    { id: 'ws-uuid-no-env', defaultEnvironmentId: 'env-a', title: 'a', sessionIds: ['s-no-env'] },
+  ]
+  const ctx = createCtx({ list: () => workspaces })
+  const session = { id: 's-no-env', header: {} }
+  assert.equal(workspaceKeyFor(ctx, session), 'ws-uuid-no-env')
+  assert.equal(workspaceKeyFor(ctx, session), 'ws-uuid-no-env')
+  assert.equal(ctx.warnings.length, 1, `只能 warn 一次，实际 ${ctx.warnings.length} 次`)
+  assert.match(ctx.warnings[0], /environments/)
+  assert.equal(workspaceKeyFor(ctx, { id: 'other-no-env', header: { cwd: '/repo/elsewhere' } }), '/repo/elsewhere')
+  assert.equal(ctx.warnings.length, 1, 'cwd 回退时不得再次告警')
+})
+
+test('DSH 0.4：读取 registry.environments 抛错时 fail-open 回退 UUID，并按原因 warn-once', () => {
+  const workspaces = [
+    { id: 'ws-uuid-env-read', defaultEnvironmentId: 'env-a', title: 'a', sessionIds: ['s-env-read'] },
+  ]
+  const ctx = createCtx({
+    list: () => workspaces,
+    environmentsGetterError: new Error('environments getter boom'),
+  })
+  const session = { id: 's-env-read', header: {} }
+  assert.equal(workspaceKeyFor(ctx, session), 'ws-uuid-env-read')
+  assert.equal(workspaceKeyFor(ctx, session), 'ws-uuid-env-read')
+  assert.equal(ctx.warnings.length, 1, `只能 warn 一次，实际 ${ctx.warnings.length} 次`)
+  assert.match(ctx.warnings[0], /environments/)
+  assert.match(ctx.warnings[0], /environments getter boom/)
+})
+
+test('DSH 0.4：mainDirectory 抛错时 fail-open 回退 UUID，并按原因 warn-once', () => {
+  const environments = {
+    calls: 0,
+    mainDirectory() {
+      this.calls += 1
+      throw new Error('env boom')
+    },
+  }
+  const workspaces = [
+    { id: 'ws-uuid-md-throw', defaultEnvironmentId: 'env-boom', title: 'a', sessionIds: ['s-md-throw'] },
+  ]
+  const ctx = createCtx({ list: () => workspaces, environments })
+  const session = { id: 's-md-throw', header: {} }
+  assert.equal(workspaceKeyFor(ctx, session), 'ws-uuid-md-throw')
+  assert.equal(workspaceKeyFor(ctx, session), 'ws-uuid-md-throw')
+  assert.equal(environments.calls, 2)
+  assert.equal(ctx.warnings.length, 1, `只能 warn 一次，实际 ${ctx.warnings.length} 次`)
+  assert.match(ctx.warnings[0], /mainDirectory/)
+  assert.match(ctx.warnings[0], /env boom/)
+  assert.equal(
+    workspaceKeyFor(ctx, { id: 'other-md-throw', header: { cwd: '/repo/elsewhere' } }),
+    '/repo/elsewhere',
+    'cwd 回退路径下 mainDirectory 抛错同样不得外抛',
+  )
+  assert.equal(ctx.warnings.length, 1, 'cwd 回退时不得再次告警')
+})
+
+test('DSH 0.4：mainDirectory 返回空路径时 fail-open 回退 UUID，并按原因 warn-once', () => {
+  const environments = { mainDirectory: () => '' }
+  const workspaces = [
+    { id: 'ws-uuid-md-empty', defaultEnvironmentId: 'env-empty', title: 'a', sessionIds: ['s-md-empty'] },
+  ]
+  const ctx = createCtx({ list: () => workspaces, environments })
+  const session = { id: 's-md-empty', header: {} }
+  assert.equal(workspaceKeyFor(ctx, session), 'ws-uuid-md-empty')
+  assert.equal(workspaceKeyFor(ctx, session), 'ws-uuid-md-empty')
+  assert.equal(ctx.warnings.length, 1, `只能 warn 一次，实际 ${ctx.warnings.length} 次`)
+  assert.match(ctx.warnings[0], /mainDirectory|空路径/)
 })

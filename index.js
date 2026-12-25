@@ -1,14 +1,27 @@
 /**
  * dsh-force-subagent — 用 /using-agent-team 命令按会话启用 Agent-Team 强制委派提示。
  *
- * 状态不落盘：门控直接派生自宿主已记录的 `command/run` 事件
- * （packages/interaction/commands/src/index.ts:373-378 写入 session 事件日志），
- * 在 systemPrompt.section 的 text(context) 里按会话读取即可，天然隔离、幂等。
+ * 开关来源与宿主「开启智能体团队协作」按钮（Team mode）双向绑定：
+ * - DSH 0.4+ 宿主有 agentTeam 投影（`{ enabled, tasks, ... }`）时以投影为准：
+ *   按钮 ON/OFF 写投影，插件 section / 门禁 / 路由注入 / Lead 工具全部读投影；
+ *   按钮关即插件关，即使历史 command/run 为 on——唯一例外是窄兼容回退：会话从未出现
+ *   `team/mode` 与 `team/task` 事件（只执行过 `/using-agent-team`、从未用过 Team 开关 /
+ *   任务板）且旧 command/run 为 enabled 时，投影 `enabled:false` 按旧状态回退（DSH 0.4
+ *   无 `team/mode` 事件的投影默认就是 false，不得把存量会话误判为关闭）；一旦出现过
+ *   任意 Team 生命周期事件（包括按钮关写的 `team/mode {enabled:false}`）即严格以投影为准；
+ * - `/using-agent-team` 命令 handler 在宿主提供 agentTeams.setEnabled 时同步写回根会话的
+ *   Team mode（按钮状态），按钮与命令由此保持一致；
+ * - 无 agentTeam 投影的旧宿主回退 `command/run` 事件语义
+ *   （packages/interaction/commands/src/index.ts:373-378 写入 session 事件日志），
+ *   在 systemPrompt.section 的 text(context) 里按会话读取即可，天然隔离、幂等。
  * 成员会话没有自己的 command/run 记录：rc.2 经 ctx.subagents.rootOf 回溯团队 root（Lead）会话开关；
  * 宿主仍暴露 agentTeams.tryMembership 时（rc.1）沿用该判定，行为不变。
  * 命令 handler 返回会话页可见的一行结果，同时投递一条模型可见的 user notice：
  * 带 task 走 agent.steer（空闲起一轮、运行中下一步送达），其余走 agent.inject（不唤醒）。
- * task 随 `command/run` 事件持久在 section 里，直到 `off`。不写任何自定义状态。
+ * task 随 `command/run` 事件持久在 section 里，直到 `off`；有 Team 投影时仅当最后一次
+ * `/using-agent-team <task>` 之后没有 `team/mode {enabled:false}` 才保留（按钮 off→on 不复活旧任务）；
+ * 上述窄兼容回退命中时（含带 task 的 legacy）同样原样保留该 task。
+ * 不写任何自定义状态。
  * tools/pre-execute：成员侧、flat 模式成员侧与 Lead 侧一律是软门禁（放行 + 投递一次模型可见提醒，复用 agent.inject 通道）；
  * 插件在任何判据下都不返回拒绝结果。监控面 = 「除编排动作（subagent / send_message / wait_agent / todo_write 等）以外的
  * 全部工具」：实现 / 取证 / 执行 / mcp__* 等未枚举工具都按「Lead 亲自下场」处理并照常放行：按阶段（派发前 / 派发后）独立计数，
@@ -216,11 +229,90 @@ export function resolveConfig(config, warn) {
 const WORKSPACE_TRACE_LIMIT = 8
 /** workspaceRegistry 反查失败只警告一次（headless 组合可能根本没有该服务）。 */
 let warnedWorkspaceRegistry = false
+/**
+ * workspace 目录解析降级按原因只警告一次：0.4 environment 路径取不到时避免每次派发刷屏。
+ * 去重键是失败原因（配置位置 / failure mode），每进程每种失败只提醒一次。
+ */
+const warnedWorkspaceDirectory = new Set()
 
-/** workspaceKey 语义：优先绝对路径，注册 id 仅作兜底；页面与宿主必须同一取值。 */
-export function workspaceKey(workspace) {
+/** 按原因去重的工作区目录降级告警；warn 缺失（直接调用 workspaceKey 未传 logger）时不计数也不告警。 */
+function warnWorkspaceDirectoryOnce(warn, reason, detail) {
+  if (warnedWorkspaceDirectory.has(reason)) return
+  if (typeof warn !== 'function') return
+  warnedWorkspaceDirectory.add(reason)
+  warn(detail)
+}
+
+/**
+ * 解析 workspace 记录对应的目录（workspace key 的首选取值），兼容两代宿主形状：
+ * 1) 旧形状：workspace.path 是非空字符串 → 直接使用，优先级最高，不查 environments；
+ * 2) DSH 0.4+：Workspace 记录不再带 path，目录在 registry.environments 里：
+ *    registry.environments.mainDirectory(workspace.defaultEnvironmentId)；
+ * 3) 都拿不到目录 → undefined（不抛异常），由调用方决定回退 String(workspace.id)。
+ * 任何失败都 fail-open 并按原因 warn-once（每进程每种失败只提醒一次，避免每次派发刷屏）。
+ */
+function resolveWorkspaceDirectory(workspace, registry, warn) {
   if (workspace === undefined || workspace === null) return undefined
   if (typeof workspace.path === 'string' && workspace.path.length > 0) return workspace.path
+  const environmentId = workspace.defaultEnvironmentId
+  if (typeof environmentId !== 'string' || environmentId.length === 0) {
+    warnWorkspaceDirectoryOnce(
+      warn,
+      'default-environment-id',
+      'workspace 记录缺少 path 与 defaultEnvironmentId，无法解析工作区目录，已 fail-open 回退。',
+    )
+    return undefined
+  }
+  let environments
+  try {
+    environments = registry?.environments
+  } catch (error) {
+    warnWorkspaceDirectoryOnce(
+      warn,
+      'environments-read',
+      `读取 workspaceRegistry.environments 失败（${error instanceof Error ? error.message : String(error)}），无法解析工作区默认环境目录，已 fail-open 回退。`,
+    )
+    return undefined
+  }
+  if (environments === undefined || environments === null || typeof environments.mainDirectory !== 'function') {
+    warnWorkspaceDirectoryOnce(
+      warn,
+      'environments-missing',
+      'workspaceRegistry.environments 不可用，无法解析工作区默认环境目录，已 fail-open 回退。',
+    )
+    return undefined
+  }
+  let directory
+  try {
+    directory = environments.mainDirectory(environmentId)
+  } catch (error) {
+    warnWorkspaceDirectoryOnce(
+      warn,
+      'main-directory',
+      `workspaceRegistry.environments.mainDirectory 失败（${error instanceof Error ? error.message : String(error)}），无法解析工作区默认环境目录，已 fail-open 回退。`,
+    )
+    return undefined
+  }
+  if (typeof directory === 'string' && directory.length > 0) return directory
+  warnWorkspaceDirectoryOnce(
+    warn,
+    'main-directory-empty',
+    'workspaceRegistry.environments.mainDirectory 返回空路径，无法解析工作区默认环境目录，已 fail-open 回退。',
+  )
+  return undefined
+}
+
+/**
+ * workspaceKey 语义：优先工作区目录（旧形状 workspace.path；DSH 0.4+ 经
+ * workspaceRegistry.environments.mainDirectory(defaultEnvironmentId) 解析），
+ * 注册 id 仅在确实拿不到目录时兜底；页面与宿主必须同一取值。
+ * options.registry = workspaceRegistry 服务（可选，旧形状 path 不需要）；
+ * options.warn = 降级告警回调（可选，通常是 ctx.logger.warn）。
+ */
+export function workspaceKey(workspace, options = {}) {
+  if (workspace === undefined || workspace === null) return undefined
+  const directory = resolveWorkspaceDirectory(workspace, options?.registry, options?.warn)
+  if (directory !== undefined) return directory
   if (workspace.id !== undefined && workspace.id !== null) return String(workspace.id)
   return undefined
 }
@@ -242,10 +334,10 @@ function sessionCwd(session) {
  * 解析会话所属工作区的 key：
  * 1) session.id ∈ workspace.sessionIds；
  * 2) 否则沿 session.header.parentSession 上溯（≤8 层，seen 防环）；
- * 3) 否则 session.cwd === workspace.path；
+ * 3) 否则 session.cwd === workspace 目录（旧形状 path / 0.4 environments.mainDirectory）；
  * 4) 否则用 session.cwd 本身（未注册目录按目录隔离）；
  * 5) 拿不到 session/cwd → undefined（回退全局默认）。
- * workspaceRegistry 缺失或反查抛错一律 fail-open，只 warn 一次。
+ * workspaceRegistry 缺失、反查抛错、环境目录解析失败一律 fail-open，按原因只 warn 一次。
  */
 export function workspaceKeyFor(ctx, session) {
   if (session === undefined || session === null) return undefined
@@ -272,6 +364,8 @@ export function workspaceKeyFor(ctx, session) {
       return undefined
     }
   }
+  const warn = (detail) => ctx?.logger?.warn?.(`[force-subagent] ${detail}`)
+  const keyFor = (workspace) => workspaceKey(workspace, { registry, warn })
   const seen = new Set()
   let cursor = session
   for (let depth = 0; depth <= WORKSPACE_TRACE_LIMIT && cursor !== undefined && cursor !== null; depth += 1) {
@@ -280,19 +374,19 @@ export function workspaceKeyFor(ctx, session) {
       if (seen.has(id)) break
       seen.add(id)
       const hit = workspaces.find((workspace) => workspaceHasSession(workspace, id))
-      if (hit !== undefined) return workspaceKey(hit)
+      if (hit !== undefined) return keyFor(hit)
     }
     const parentId = cursor?.header?.parentSession
     if (typeof parentId !== 'string' || parentId.length === 0) break
     // 先用父会话 id 比对登记表：父会话对象未加载时也能命中，不必依赖 sessions.get。
     const parentHit = workspaces.find((workspace) => workspaceHasSession(workspace, parentId))
-    if (parentHit !== undefined) return workspaceKey(parentHit)
+    if (parentHit !== undefined) return keyFor(parentHit)
     cursor = ctx?.get?.('sessions')?.get?.(parentId)
   }
   const cwd = sessionCwd(session)
   if (cwd === undefined) return undefined
-  const byPath = workspaces.find((workspace) => typeof workspace?.path === 'string' && workspace.path === cwd)
-  if (byPath !== undefined) return workspaceKey(byPath)
+  const byPath = workspaces.find((workspace) => resolveWorkspaceDirectory(workspace, registry, warn) === cwd)
+  if (byPath !== undefined) return keyFor(byPath)
   return cwd
 }
 
@@ -570,10 +664,14 @@ function sessionIdOf(session) {
  * （同文件 :42-44）——reasoningEffort 本来就被注入逻辑删掉，不参与比较。
  * 读通道用宿主公开的投影读面 `ctx.sessionProjections.snapshot(session)`（生产先例：
  * packages/api/session-controller/src/control.ts:67；该单元由 core/agent-loop/src/index.ts:334 注册）。
+ * @param preloaded - 可选：同一次激活里 agentTeam 投影读取复用结果
+ *   （`{ snapshot }` 或 `{ error }`，仅 snapshot-only 旧宿主由 activationCommandState 传入；
+ *   该 snapshot 必须是不带 keys 的 `snapshot(session)` 全量读，values 同时含 agentTeam 与
+ *   modelSelection——带 `['agentTeam']` 的过滤读不可复用，会丢掉 modelSelection）。
  * @returns {provider, model}，或 undefined（服务缺失 / 该单元未注册 / provider|model 不成对
  *   —— 判定不了就不比较，也不 warn）；ctx.get 或 snapshot 抛错时把 error 交给 onFailure，由调用方 warn 一次。
  */
-export function sessionModelSelection(ctx, session, onFailure) {
+export function sessionModelSelection(ctx, session, onFailure, preloaded) {
   if (session === undefined || session === null) return undefined
   const report = (error) => {
     if (typeof onFailure === 'function') onFailure(error)
@@ -587,11 +685,19 @@ export function sessionModelSelection(ctx, session, onFailure) {
   }
   if (projections === undefined || projections === null || typeof projections.snapshot !== 'function') return undefined
   let snapshot
-  try {
-    snapshot = projections.snapshot(session)
-  } catch (error) {
-    report(error)
-    return undefined
+  if (preloaded !== undefined && preloaded !== null) {
+    if (preloaded.error !== undefined) {
+      report(preloaded.error)
+      return undefined
+    }
+    snapshot = preloaded.snapshot
+  } else {
+    try {
+      snapshot = projections.snapshot(session)
+    } catch (error) {
+      report(error)
+      return undefined
+    }
   }
   const view = snapshot?.values?.modelSelection
   const selection = view?.next ?? view?.lastUsed
@@ -1228,8 +1334,205 @@ export function commandState(session) {
   return { enabled: false }
 }
 
-/** 门禁用的开关判定：`commandState(session).enabled` 的薄封装。 */
-const enabledIn = (session) => commandState(session).enabled
+/**
+ * Team 投影读取失败按 ctx 只 warn 一次（同进程内每个 ctx 一条，避免每次装配/门禁刷屏）。
+ * ctx 不是对象 / 函数（理论上不会发生）时退化为进程级只提醒一次。
+ */
+const warnedTeamProjection = new WeakSet()
+let warnedTeamProjectionWithoutCtx = false
+
+function warnTeamProjectionOnce(ctx, error) {
+  const key = ctx !== null && (typeof ctx === 'object' || typeof ctx === 'function') ? ctx : undefined
+  if (key !== undefined) {
+    if (warnedTeamProjection.has(key)) return
+    warnedTeamProjection.add(key)
+  } else {
+    if (warnedTeamProjectionWithoutCtx) return
+    warnedTeamProjectionWithoutCtx = true
+  }
+  try {
+    ctx?.logger?.warn?.(`[force-subagent] 读取 agentTeam 投影失败，回退 /using-agent-team 命令状态：${error instanceof Error ? error.message : String(error)}`)
+  } catch (warnError) {
+    // 告警通道自身失败不得影响开关判定（继续 fail-open 回退 command/run），但也不得被空 catch
+    // 吞掉：与 overrideWarn 同口径，本函数按 ctx 已先行去重（进程级 / 无 ctx 时亦只走一次），
+    // 故这里首次失败只 console.error 一次，不抛。
+    console.error(`[force-subagent] agentTeam 投影告警通道失败：${warnError instanceof Error ? warnError.message : String(warnError)}`)
+  }
+}
+
+/**
+ * 读取 agentTeam 投影的原始结果（团队开关判定与旧快照宿主上的模型覆盖观测共用一次读取）：
+ * - attempted=false：无 sessionProjections 服务 / 无读取方法 / session 缺失（旧宿主语义）；
+ * - error：ctx.get 或投影读取抛错；
+ * - value：true/false，或 undefined（values.agentTeam 非对象 / enabled 非 boolean，无法判定）；
+ * - reusable=true 仅当走的是已弃用 snapshot(session) 回退（不传 keys）：返回的原始 snapshot
+ *   （或 error）是全量 values，同时含 agentTeam 与 modelSelection，可交给 sessionModelSelection
+ *   复用，避免旧宿主每次激活重复读两次投影。切勿传 ['agentTeam']——宿主会按 keys 过滤 values，
+ *   只剩 agentTeam、丢掉 modelSelection，复用即读不到会话模型。
+ *   getProjections(session, ['agentTeam']) 同样按 key 过滤，不能用于 modelSelection，故不标记 reusable。
+ */
+function readTeamProjection(ctx, session) {
+  if (session === undefined || session === null) return { attempted: false, reusable: false }
+  let projections
+  try {
+    projections = ctx?.get?.('sessionProjections')
+  } catch (error) {
+    return { attempted: true, reusable: false, error }
+  }
+  if (projections === undefined || projections === null) return { attempted: false, reusable: false }
+  let read
+  let fromSnapshot = false
+  try {
+    if (typeof projections.getProjections === 'function') {
+      read = () => projections.getProjections(session, ['agentTeam'])
+    } else if (typeof projections.snapshot === 'function') {
+      fromSnapshot = true
+      // 不传 keys：全量读含 agentTeam 与 modelSelection，方可复用为 preloaded。
+      read = () => projections.snapshot(session)
+    }
+  } catch (error) {
+    return { attempted: true, reusable: false, error }
+  }
+  if (read === undefined) return { attempted: false, reusable: false }
+  let snapshot
+  try {
+    snapshot = read()
+  } catch (error) {
+    return { attempted: true, reusable: fromSnapshot, error }
+  }
+  const reusableSnapshot = fromSnapshot ? snapshot : undefined
+  const team = snapshot?.values?.agentTeam
+  if (team === null || typeof team !== 'object' || Array.isArray(team) || typeof team.enabled !== 'boolean') {
+    return { attempted: true, reusable: fromSnapshot, snapshot: reusableSnapshot, value: undefined }
+  }
+  return { attempted: true, reusable: fromSnapshot, snapshot: reusableSnapshot, value: team.enabled === true }
+}
+
+/**
+ * 读取宿主「智能体团队协作」开关（agentTeam 投影，packages/team/agent-team/src/projection.ts）。
+ * 读取优先 getProjections(session, ['agentTeam'])，没有该方法时兼容已弃用的 snapshot(session)
+ * （不传 keys，全量读；带 keys 的过滤读会丢 modelSelection，见 readTeamProjection）。
+ * - 返回 true / false：投影存在且 enabled 是 boolean；
+ * - 返回 undefined：sessionProjections 服务或读取方法缺失、values.agentTeam 不是对象、
+ *   enabled 不是 boolean（无法判定 → 调用方回退 command/run 旧语义）；
+ * - ctx.get 或读取抛错：按 ctx warn-once 并返回 undefined，绝不抛出。
+ */
+export function teamModeSelection(ctx, session) {
+  const read = readTeamProjection(ctx, session)
+  if (read.error !== undefined) {
+    warnTeamProjectionOnce(ctx, read.error)
+    return undefined
+  }
+  return read.value
+}
+
+/**
+ * Team 投影 enabled=true 时决定是否保留旧 command/run 下达的 task：
+ * 仅当最后一次 `/using-agent-team <task>` 的 command/run 事件之后没有 `team/mode {enabled:false}`
+ * 事件才保留（按钮 off→on 不得复活旧任务）；事件读不到 / 找不到命令事件时保守不保留。
+ */
+function commandTaskSurvivesTeamToggle(session, legacyTask) {
+  let events
+  try {
+    events = readEvents(session)
+  } catch {
+    // 事件不可读 → 保守不保留旧 task；legacy 读取失败已由 commandState 的调用方告警路径处理。
+    return false
+  }
+  if (!Array.isArray(events)) return false
+  let commandIndex = -1
+  let commandTask
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]
+    if (event?.type !== 'command/run' || event?.data?.name !== COMMAND_NAME) continue
+    const parsed = parseCommandInput(event.data.args)
+    commandIndex = index
+    commandTask = parsed.enabled && typeof parsed.task === 'string' ? parsed.task : undefined
+    break
+  }
+  if (commandIndex < 0 || commandTask === undefined || commandTask !== legacyTask) return false
+  for (let index = commandIndex + 1; index < events.length; index += 1) {
+    const event = events[index]
+    if (event?.type === 'team/mode' && event?.data?.enabled === false) return false
+  }
+  return true
+}
+
+/**
+ * 会话是否出现过 Team 生命周期事件（任意 `team/mode` 或 `team/task`）。
+ * 出现过即表示该会话已进入 Team 开关 / 任务板语义，投影 `enabled:false` 时不再回退旧状态。
+ * 事件不可读 / 非数组时保守返回 true（阻止回退）；正常路径下 commandState 已先行读过同一事件源。
+ */
+function hasTeamLifecycleEvents(session) {
+  let events
+  try {
+    events = readEvents(session)
+  } catch {
+    return true
+  }
+  if (!Array.isArray(events)) return true
+  return events.some((event) => event?.type === 'team/mode' || event?.type === 'team/task')
+}
+
+/** legacy command/run 状态 + Team 投影值（true/false/undefined）→ 统一有效状态。 */
+function combineCommandState(legacy, team, session) {
+  if (team === undefined) return legacy
+  if (team === false) {
+    // 窄兼容回退：从未出现过 Team 生命周期事件的存量会话（只用过 /using-agent-team），
+    // DSH 0.4 投影在无 team/mode 事件时默认 enabled:false，回退旧 legacy 状态（含 task）；
+    // 出现过任意 team/mode 或 team/task（按钮关也写 team/mode false）则严格以投影为准。
+    if (legacy.enabled === true && !hasTeamLifecycleEvents(session)) return legacy
+    return { enabled: false }
+  }
+  if (legacy.enabled === true && typeof legacy.task === 'string' && legacy.task.length > 0) {
+    if (commandTaskSurvivesTeamToggle(session, legacy.task)) return { enabled: true, task: legacy.task }
+  }
+  return { enabled: true }
+}
+
+/**
+ * 统一开关判定（section / 各类门禁 / 子代理路由注入 / Lead 专用工具共用）：
+ * 1) 先按旧语义解析 command/run（事件不可读时保留原样抛 TypeError，由调用方现有 catch 转 warn）；
+ * 2) 有 agentTeam 投影：team=false → 严格关闭（按钮关即插件关，即使历史 command/run on），
+ *    唯一例外是窄兼容回退——会话完全没有 team/mode 与 team/task 事件且 legacy 为 enabled
+ *    时返回旧 legacy 状态（含 task）；team=true → 开启；legacy 有 task 且 enabled 时，
+ *    仅当 task 后没有 team/mode false 才保留 task；
+ * 3) 无投影 / 投影无法判定（旧宿主）→ 原样返回 legacy，完全兼容 command/run 语义。
+ */
+export function effectiveCommandState(ctx, session) {
+  const legacy = commandState(session)
+  const team = teamModeSelection(ctx, session)
+  return combineCommandState(legacy, team, session)
+}
+
+/**
+ * startActivation 专用：与 effectiveCommandState 判定完全一致，但保留本次投影读取结果，
+ * 供同一次激活里的模型覆盖留痕（sessionModelSelection）复用，旧快照宿主每次激活只读一次投影。
+ * preloaded 仅在 snapshot-only 回退（snapshot(session) 无 keys、全量 values 含 modelSelection）
+ * 时传入；getProjections 的 ['agentTeam'] 过滤读不复用，sessionModelSelection 自行 snapshot(session)。
+ */
+function activationCommandState(ctx, session) {
+  const legacy = commandState(session)
+  const read = readTeamProjection(ctx, session)
+  let team = read.value
+  if (read.error !== undefined) {
+    warnTeamProjectionOnce(ctx, read.error)
+    team = undefined
+  }
+  const preloaded = read.reusable === true
+    ? (read.error !== undefined ? { error: read.error } : { snapshot: read.snapshot })
+    : undefined
+  return { state: combineCommandState(legacy, team, session), preloaded }
+}
+
+/**
+ * 旧宿主（无 agentTeam 投影）或事件层判定的薄封装：`commandState(session).enabled`。
+ * 插件内部统一走 effectiveCommandState；导出保留既有行为供兼容调用。
+ */
+export const enabledIn = (session) => commandState(session).enabled
+
+/** 内部统一开关判定薄封装：有 Team 投影以投影为准，无投影回退 command/run。 */
+const effectiveEnabledIn = (ctx, session) => effectiveCommandState(ctx, session).enabled
 
 /**
  * 取会话事件。真实 Session 的事件日志是私有的，只暴露 snapshotEvents()
@@ -1916,13 +2219,13 @@ export function apply(ctx, config = {}) {
       if (identityUnavailable) return next()
       // wait_agent 空转拦截：判据只看「本 turn 内上一次工具调用是否也是 wait_agent」——相邻两次
       // wait_agent 之间没有任何有效动作，只说明在空转。不用成员状态 API，避免依赖未验证的接口。
-      // 门控：空转拦截只在 /using-agent-team 开启时生效。成员会话没有自己的 command/run 记录，
-      // 开关语义必须取 root 会话（同下方成员门禁 enabledIn(membership.root?.session)）。
+      // 门控：空转拦截只在 /using-agent-team 或 Team 按钮开启时生效。成员会话没有自己的 command/run 记录，
+      // 开关语义必须取 root 会话（同下方成员门禁 effectiveEnabledIn(ctx, membership.root?.session)）。
       if (tool === 'wait_agent') {
         const gateSession = membership?.root?.session ?? agent?.session
         let waitGateEnabled = false
         try {
-          waitGateEnabled = gateSession !== undefined && gateSession !== null && enabledIn(gateSession) === true
+          waitGateEnabled = gateSession !== undefined && gateSession !== null && effectiveEnabledIn(ctx, gateSession) === true
         } catch (error) {
           // 开关读不到 → 与其它门禁同策略 fail-open：warn 一次后按普通方式处理。
           warnFailOpen(tool, `wait_agent 空转拦截读取开关状态失败：${error instanceof Error ? error.message : String(error)}`)
@@ -1986,9 +2289,9 @@ export function apply(ctx, config = {}) {
           let gateEnabled = false
           try {
             teamEvents = readEvents(teamSession)
-            // 开关与其余三条门禁同一来源（成员会话没有自己的 command/run 记录）：
-            // /using-agent-team off 时本门禁也完全不干预，保持插件「off 即不干预」的既有契约。
-            gateEnabled = enabledIn(teamSession) === true
+            // 开关与其余三条门禁同一来源（有 Team 投影以投影为准，无投影回退 command/run）：
+            // /using-agent-team off 或 Team 按钮关闭时本门禁完全不干预，保持插件「off 即不干预」的既有契约。
+            gateEnabled = effectiveEnabledIn(ctx, teamSession) === true
           } catch (error) {
             warnFailOpen(tool, `已完成成员门禁读取 Team 事件失败：${error instanceof Error ? error.message : String(error)}`)
             teamEvents = undefined
@@ -2026,7 +2329,7 @@ export function apply(ctx, config = {}) {
       if (membership?.role === 'teammate') {
         // flat 模式：成员自己执行，只封死派子代理这条路；白名单不再限制成员的其余工具。
         if (modeFor() === 'flat') {
-          if (DELEGATION_TOOLS.has(tool) && enabledIn(membership.root?.session)) {
+          if (DELEGATION_TOOLS.has(tool) && effectiveEnabledIn(ctx, membership.root?.session)) {
             // 去重键 = 共享锚点 helper（与 lead-evidence 同口径）：成员锚点取成员自身会话
             // （agent.session），插话后令牌变化 → 重新提醒一次；成员会话拿不到 turn/start 时
             // 退化成原静态键，绝不抛错。
@@ -2039,7 +2342,7 @@ export function apply(ctx, config = {}) {
         // nested 模式（默认）：编排动作短路只对成员生效——read / grep / glob 属于校验集合，若提前放行会绕过下面的 Lead 取证门禁。
         if (isAllowedTool(tool, caps)) return next()
         // 开关取 Lead（root）会话：成员会话没有自己的 command/run 记录。
-        if (enabledIn(membership.root?.session)) {
+        if (effectiveEnabledIn(ctx, membership.root?.session)) {
           // 去重键 = 共享锚点 helper（与 lead-evidence 同口径）：成员锚点取成员自身会话
           // （agent.session），插话后令牌变化 → 重新提醒一次；成员会话拿不到 turn/start 时退化成
           // 原静态键，绝不抛错。
@@ -2079,7 +2382,7 @@ export function apply(ctx, config = {}) {
         }
         let enabled
         try {
-          enabled = enabledIn(session)
+          enabled = effectiveEnabledIn(ctx, session)
         } catch (error) {
           warnFailOpen(tool, `Lead 门禁读取会话事件失败：${error instanceof Error ? error.message : String(error)}`)
           return next()
@@ -2135,7 +2438,7 @@ export function apply(ctx, config = {}) {
     }
   })
 
-  // 子代理模型路由：判别只看两件事——本会话 /using-agent-team 已开启，且 spec.provider 对应的
+  // 子代理模型路由：判别只看两件事——本会话 /using-agent-team 或 Team 按钮已开启，且 spec.provider 对应的
   // provider 声明了 capabilities.agentOptions（公开访问器 subagents.getProvider，见
   // subagent/src/index.ts:573-575；能力形状见 subagent-fork-in-process/src/index.ts:61-62）。
   // 成员判定 = childId ∈ root 会话 team/member 事件登记的 member.id 集合；childId 存在本身不是判据。
@@ -2188,13 +2491,13 @@ export function apply(ctx, config = {}) {
   const KIND_LABEL = { member: '成员', subagent: '子代理', reviewer: '审查代码', engineRestart: '引擎重启' }
   const kindLabel = (kind) => KIND_LABEL[kind] ?? String(kind)
 
-  const observeRouteOverride = (agent, gateSession, kind, workspaceKey, route, scopedHit) => {
+  const observeRouteOverride = (agent, gateSession, kind, workspaceKey, route, scopedHit, preloadedProjection) => {
     try {
       if (gateSession === null || typeof gateSession !== 'object') return
       if (typeof route?.provider !== 'string' || typeof route?.model !== 'string') return
       const sessionModel = sessionModelSelection(ctx, gateSession, (error) => {
         warnOverrideRead(`读取会话 ${sessionIdOf(gateSession) ?? '（id 不可读）'} 的当前模型失败：${error instanceof Error ? error.message : String(error)}`)
-      })
+      }, preloadedProjection)
       if (sessionModel === undefined) return
       if (sessionModel.provider === route.provider && sessionModel.model === route.model) return
       const routeKey = `${kind}|${route.provider}/${route.model}`
@@ -2251,7 +2554,8 @@ export function apply(ctx, config = {}) {
           // 先解析 membership 拿团队 root 会话，否则 teammate 派生的子代理会漏注入。
           const parentMembership = resolveMembership(ctx, parent)
           const gateSession = parentMembership?.root?.session ?? parent?.session
-          if (commandState(gateSession).enabled) {
+          const gate = activationCommandState(ctx, gateSession)
+          if (gate.state.enabled) {
             // 能力判定只认公开访问器返回的 provider 对象；拿不到（无 getProvider / undefined / 非对象）
             // 就 fail-open 不注入，也不 warn——这不是故障，只是该 provider 未注册或不可查询。
             const provider = typeof subagents.getProvider === 'function' ? subagents.getProvider(spec.provider) : undefined
@@ -2268,7 +2572,8 @@ export function apply(ctx, config = {}) {
               const isMember = typeof spec.childId === 'string'
                 ? (rosterIds.size > 0 ? rosterIds.has(spec.childId) : parentMembership?.role === 'lead')
                 : parentMembership?.role === 'lead'
-              // 工作区覆盖：workspaceKey 优先取工作区 path，未注册目录用 cwd 本身；拿不到则回退全局。
+              // 工作区覆盖：workspaceKey 优先取工作区目录（旧形状 path；0.4 由 environments.mainDirectory 解析），
+              // 未注册目录用 cwd 本身；目录与 cwd 都拿不到则回退全局。
               const workspaceKey = workspaceKeyFor(ctx, gateSession)
               // engineRestart / reviewer 是可选路由：只在激活本身被识别为对应任务（引擎重启 / 审查代码）时
               // 参与判定，优先级链是 工作区 engineRestart > 全局 engineRestart > 工作区 reviewer > 全局 reviewer
@@ -2304,7 +2609,8 @@ export function apply(ctx, config = {}) {
               if (nested) nextSpec = { ...nextSpec, request: { ...request, agentOptions } }
               // 注入已经发生（覆盖优先不变），这里只补留痕：注入模型 ≠ 会话当前模型时 warn + [team-gate] 提醒各一次。
               observeRouteOverride(parent, gateSession, kind, workspaceKey, route,
-                workspaceKey !== undefined && live.workspaces?.[workspaceKey]?.[kind] !== undefined)
+                workspaceKey !== undefined && live.workspaces?.[workspaceKey]?.[kind] !== undefined,
+                gate.preloaded)
             }
           }
         } catch (error) {
@@ -2375,7 +2681,7 @@ export function apply(ctx, config = {}) {
             }
             let gateEnabled
             try {
-              gateEnabled = enabledIn(session)
+              gateEnabled = effectiveEnabledIn(ctx, session)
             } catch (error) {
               return { ok: false, message: `self_work_intent 读取会话事件失败，本次未关闭提醒：${error instanceof Error ? error.message : String(error)}` }
             }
@@ -2433,7 +2739,7 @@ export function apply(ctx, config = {}) {
             }
             let gateEnabled
             try {
-              gateEnabled = enabledIn(session)
+              gateEnabled = effectiveEnabledIn(ctx, session)
             } catch (error) {
               return { ok: false, message: `dispatch_judgement 读取会话事件失败，本次未记录【先判断】：${error instanceof Error ? error.message : String(error)}` }
             }
@@ -2474,10 +2780,10 @@ export function apply(ctx, config = {}) {
           const membership = agent === undefined ? undefined : resolveMembership(ctx, agent)
           if (membership?.role === 'teammate') {
             const rootSession = membership.root.session
-            return promptText(commandState(rootSession), memberNudge(caps, mode))
+            return promptText(effectiveCommandState(ctx, rootSession), memberNudge(caps, mode))
           }
           const nudge = leadNudge(caps, optOutToolReady)
-          return promptText(commandState(session), mode === 'flat' ? nudge + flatLeadAppendix(caps) : nudge)
+          return promptText(effectiveCommandState(ctx, session), mode === 'flat' ? nudge + flatLeadAppendix(caps) : nudge)
         } catch (error) {
           ctx.logger?.warn?.(`[force-subagent] 读取会话事件失败，本次不注入 Agent-Team 提示：${error instanceof Error ? error.message : String(error)}`)
           return ''
@@ -2489,9 +2795,8 @@ export function apply(ctx, config = {}) {
     ctx.logger?.warn?.(`[force-subagent] systemPrompt section "${SECTION_NAME}" 已存在（同一插件只允许挂载一次：检查 profile 是否同时存在 bundle 自挂载与手工 insert）。本次跳过 section 注册，命令仍会注册。`)
   }
 
-  /** 命令 handler：会话页一行结果 + 一条模型可见 notice（带 task 走 steer，其余走 inject）。 */
-  const handleCommand = (invocation) => {
-    const state = parseCommandInput(invocation?.rawInput)
+  /** 投递模型可见 notice 并返回会话页一行结果（原命令成功路径，setEnabled 同步之后执行）。 */
+  const finishCommand = (invocation, state) => {
     deliver(
       invocation?.agent,
       state.enabled && state.task !== undefined ? 'steer' : 'inject',
@@ -2499,6 +2804,65 @@ export function apply(ctx, config = {}) {
       (detail) => ctx.logger?.warn?.(`[force-subagent] ${detail}，命令仍返回成功。`),
     )
     return { kind: 'success', text: resultText(state) }
+  }
+
+  /**
+   * 把命令开关同步回宿主 Team mode（根会话 agentTeams.setEnabled）。
+   * 仅当 root === agent 时允许（宿主 setEnabled 对后代抛 TEAM_LEAD_REQUIRED）；失败返回 error 结果，
+   * 不投递 notice、不抛异常。agent / root 缺失或 rootOf 抛错同样收敛为 error。
+   */
+  const syncTeamMode = async (agentTeams, setEnabled, invocation, state) => {
+    const agent = invocation?.agent
+    if (agent === undefined || agent === null) {
+      return { ok: false, result: { kind: 'error', text: '同步智能体团队协作开关失败：无法定位当前会话（invocation.agent 缺失）。' } }
+    }
+    let root
+    try {
+      const subagents = ctx.get?.('subagents')
+      root = typeof subagents?.rootOf === 'function' ? subagents.rootOf(agent) : agent
+    } catch (error) {
+      return { ok: false, result: { kind: 'error', text: `同步智能体团队协作开关失败：${errText(error)}` } }
+    }
+    if (root === undefined || root === null) {
+      return { ok: false, result: { kind: 'error', text: '同步智能体团队协作开关失败：无法定位团队根会话。' } }
+    }
+    if (root !== agent) {
+      return { ok: false, result: { kind: 'error', text: '/using-agent-team 只能在根会话执行（智能体团队协作开关仅根会话可切换）。' } }
+    }
+    try {
+      await setEnabled.call(agentTeams, root, state.enabled, invocation?.signal)
+    } catch (error) {
+      return { ok: false, result: { kind: 'error', text: `同步智能体团队协作开关失败：${errText(error)}` } }
+    }
+    return { ok: true }
+  }
+
+  /**
+   * 命令 handler：会话页一行结果 + 一条模型可见 notice（带 task 走 steer，其余走 inject）。
+   * 双向绑定：宿主存在 agentTeams.setEnabled 时先同步 Team mode（返回 Promise，宿主命令服务 await），
+   * 同步成功后才 deliver；旧宿主 / 无团队包跳过同步并保持同步返回（兼容既有同步调用方）。
+   * 同步失败返回 error 且不 deliver。
+   */
+  const handleCommand = (invocation) => {
+    const state = parseCommandInput(invocation?.rawInput)
+    let agentTeams
+    try {
+      agentTeams = ctx.get?.('agentTeams')
+    } catch (error) {
+      return { kind: 'error', text: `同步智能体团队协作开关失败：${errText(error)}` }
+    }
+    let setEnabled
+    if (agentTeams !== undefined && agentTeams !== null) {
+      try {
+        setEnabled = agentTeams.setEnabled
+      } catch (error) {
+        return { kind: 'error', text: `同步智能体团队协作开关失败：${errText(error)}` }
+      }
+    }
+    if (typeof setEnabled !== 'function') return finishCommand(invocation, state)
+    return syncTeamMode(agentTeams, setEnabled, invocation, state).then((synced) => (
+      synced.ok ? finishCommand(invocation, state) : synced.result
+    ))
   }
 
   try {

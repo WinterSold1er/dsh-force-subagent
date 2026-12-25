@@ -57,22 +57,42 @@ const PROVIDERS = {
  * 会话模型走 sessionProjections.snapshot。
  * @param projection - undefined = 不提供 sessionProjections 服务；'throw' = snapshot 抛错；
  *                     null = 有服务但视图里没有 modelSelection 单元；函数 = 返回该会话的 modelSelection 视图。
+ * @param keysAware - true = 模拟真实宿主的 keys 过滤：snapshot(session, keys) 在 keys 非空时
+ *                     只返回被请求的 key（旧宿主回退路径不得传 ['agentTeam']，否则 modelSelection
+ *                     被过滤掉）；不传 keys 时返回 agentTeam + modelSelection 全量。此时宿主只有
+ *                     snapshot、没有 getProjections（snapshot-only 旧宿主）。
  */
-function createHost({ projection } = {}) {
+function createHost({ projection, keysAware = false } = {}) {
   const warnings = []
   const notices = []
   const startedCalls = []
   const snapshotCalls = []
+  const snapshotKeys = []
   const services = {
     systemPrompt: { section: () => {} },
     commands: { register: () => {} },
   }
   if (projection !== undefined) {
     services.sessionProjections = {
-      snapshot(session) {
+      snapshot(session, keys) {
         snapshotCalls.push(session)
+        snapshotKeys.push(keys)
         if (projection === 'throw') throw new Error('projection drive unavailable')
-        return { asOfSeq: 12, values: projection === null ? {} : { modelSelection: projection(session) } }
+        const allValues = keysAware
+          ? {
+              agentTeam: { enabled: true, tasks: [] },
+              ...(projection === null ? {} : { modelSelection: projection(session) }),
+            }
+          : projection === null ? {} : { modelSelection: projection(session) }
+        // 真实宿主按 keys 过滤 values：只请求 ['agentTeam'] 时 modelSelection 不在返回里。
+        if (keysAware && Array.isArray(keys) && keys.length > 0) {
+          const values = {}
+          for (const key of keys) {
+            if (key in allValues) values[key] = allValues[key]
+          }
+          return { asOfSeq: 12, values }
+        }
+        return { asOfSeq: 12, values: allValues }
       },
     }
   }
@@ -116,7 +136,7 @@ function createHost({ projection } = {}) {
     }),
     effect: (factory) => factory(),
   }
-  return { ctx, warnings, notices, startedCalls, snapshotCalls, subagents: createProxy(), backing }
+  return { ctx, warnings, notices, startedCalls, snapshotCalls, snapshotKeys, subagents: createProxy(), backing }
 }
 
 /** Lead 会话：真实 Session 暴露 id / cwd；事件面复刻插件用到的读取口。 */
@@ -751,4 +771,43 @@ test('R25 route 带 reasoningEffort 且 provider+model 与会话模型不同：�
     assert.equal(host.notices.length, 1, `R25（Flat）：notice 必须恰好一条，实际 ${host.notices.length} 条`)
     assert.match(String(host.notices[0]?.content?.[0]?.text ?? ''), /^\[team-gate\] MODEL_OVERRIDE:/)
   }
+})
+
+// ── snapshot-only 旧宿主：keys 过滤不得吞掉 modelSelection ───────────────────
+
+test('R26 snapshot-only 旧宿主（keys-aware）：snapshot() 无 keys 读全量，覆盖仍留痕一次 + 一条 MODEL_OVERRIDE notice', async () => {
+  // 反例复现：旧实现 readTeamProjection 回退 snapshot(session, ['agentTeam'])，
+  // 真实宿主按 keys 过滤 values → preloaded 只含 agentTeam、没有 modelSelection →
+  // sessionModelSelection 读不到会话模型，observeRouteOverride 静默跳过全部留痕。
+  // 本用例的 fake snapshot 必须真实按 keys 过滤（见 createHost keysAware），
+  // 否则旧实现也会假绿。
+  const host = createHost({ projection: () => modelView(SESSION_ROUTE), keysAware: true })
+  apply(host.ctx, workspaceConfig({ member: { ...MEMBER_ROUTE }, subagent: { ...MEMBER_ROUTE } }))
+  const agent = parentAgent(host, leadSession([runEvent('on'), memberEvent('child-1')]))
+
+  await host.subagents.startActivation(childSpec(agent, { childId: 'child-1' }))
+
+  assert.deepEqual(
+    forwarded(host)?.request?.agentOptions,
+    { provider: MEMBER_ROUTE.provider, model: MEMBER_ROUTE.model },
+    'R26：snapshot-only 宿主上注入仍必须生效',
+  )
+  // 修复后的真实调用形状：只用 snapshot(session) 无 keys 读一次全量（agentTeam + modelSelection），
+  // 并复用为 preloaded；不得出现 snapshot(session, ['agentTeam']) 的 keys 过滤读。
+  assert.equal(host.snapshotCalls.length, 1, `R26：同一次激活应只读一次投影并复用 preloaded，实际 ${host.snapshotCalls.length} 次`)
+  assert.ok(
+    host.snapshotKeys.every((keys) => keys === undefined),
+    `R26：snapshot-only 宿主的 snapshot 调用不得传 keys（尤其不得只传 ['agentTeam']），实际 keys：${JSON.stringify(host.snapshotKeys)}`,
+  )
+
+  const warns = overrideWarnings(host)
+  assert.equal(warns.length, 1, `R26：keys-aware 宿主上覆盖仍必须留痕一次，实际 ${warns.length} 次：${JSON.stringify(host.warnings)}`)
+  const text = String(warns[0])
+  assert.ok(text.includes(SESSION_ID), `R26：留痕必须含 session id，实际「${text}」`)
+  assert.ok(text.includes(`${SESSION_ROUTE.provider}/${SESSION_ROUTE.model}`), `R26：留痕必须含会话当前模型（modelSelection 不得被 keys 过滤吞掉），实际「${text}」`)
+  assert.ok(text.includes(`${MEMBER_ROUTE.provider}/${MEMBER_ROUTE.model}`), `R26：留痕必须含注入模型，实际「${text}」`)
+
+  assert.equal(host.notices.length, 1, `R26：必须恰好一条 MODEL_OVERRIDE notice，实际 ${host.notices.length} 条`)
+  assert.match(String(host.notices[0]?.content?.[0]?.text ?? ''), /^\[team-gate\] MODEL_OVERRIDE:/, 'R26：notice 必须走 [team-gate] 通道')
+  assert.ok(String(host.notices[0]?.content?.[0]?.text ?? '').includes(`${SESSION_ROUTE.provider}/${SESSION_ROUTE.model}`), 'R26：notice 必须点名会话当前模型')
 })
