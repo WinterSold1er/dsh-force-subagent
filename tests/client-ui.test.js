@@ -132,7 +132,7 @@ function catalogGroups() {
   ];
 }
 
-test('client.js 注册 main、sidebar.panellist、hero、会话头、会话菜单与 dispatch_judgement 工具行六个入口', () => {
+test('client.js 注册 main、sidebar.panellist、hero、会话头与会话菜单五个入口', () => {
   const { entries } = applyWithFakeCtx();
   const names = entries.map((entry) => entry.registration.name).sort();
   assert.deepEqual(names, [
@@ -141,7 +141,6 @@ test('client.js 注册 main、sidebar.panellist、hero、会话头、会话菜�
     'main',
     'sidebar.panellist',
     'sidebar.workspaces.session.menu.item',
-    'tool.call.toolview',
   ]);
 
   const main = entryOf(entries, 'main');
@@ -152,15 +151,6 @@ test('client.js 注册 main、sidebar.panellist、hero、会话头、会话菜�
   assert.equal(sidebar.registration.label, '强制委派');
   assert.equal(typeof sidebar.component, 'function');
   assert.equal(typeof main.component, 'function');
-
-  const toolview = entryOf(entries, 'tool.call.toolview');
-  assert.ok(toolview, '必须注册 tool.call.toolview 工具行入口');
-  assert.equal(toolview.registration.key, 'dispatch_judgement', '工具行入口 key 必须为 dispatch_judgement');
-  assert.equal(typeof toolview.component, 'function', '工具行入口 component 必须是函数');
-  // 其余入口不得被新增工具行挤掉或改名（deepEqual 已钉死集合，这里再钉死每个旧入口仍可查到）。
-  for (const name of ['main', 'sidebar.panellist', 'conversation.hero.options', 'conversation.session.header.actions', 'sidebar.workspaces.session.menu.item']) {
-    assert.ok(entryOf(entries, name), `旧入口 ${name} 不得丢失`);
-  }
 });
 
 test('sidebar 图标只渲染分叉图形，不自行绑定点击', () => {
@@ -219,25 +209,9 @@ test('module.exports.__test 暴露纯逻辑给 Node 调用', () => {
     'workspacesRecordOf',
     'buildAllWorkspacesMutation',
     'enumerableWorkspaceKeys',
-    'judgementRowModel',
   ]) {
     assert.equal(typeof plugin.__test[name], 'function', 'missing __test.' + name);
   }
-});
-
-test('dispatch_judgement 工具行：静态注册口径与 judgementRowModel 导出 smoke', () => {
-  assert.match(CODE, /function\s+judgementRowModel\(/, 'client.js 必须定义 judgementRowModel 纯模型');
-  assert.match(CODE, /function\s+DispatchJudgementRow\(/, 'client.js 必须定义 DispatchJudgementRow 组件');
-  assert.match(CODE, /['"]tool\.call\.toolview['"]/, 'client.js 必须注册 tool.call.toolview 入口');
-  assert.match(CODE, /key:\s*['"]dispatch_judgement['"]/, 'tool.call.toolview 注册 key 必须为 dispatch_judgement');
-  assert.match(CODE, /['"]先判断['"]/, '工具行标题必须是「先判断」');
-  assert.match(CODE, /judgementRowModel:\s*judgementRowModel/, '__test 必须导出 judgementRowModel');
-
-  const { __test } = loadPlugin();
-  const preparing = __test.judgementRowModel(null);
-  assert.equal(preparing.state, 'preparing');
-  assert.equal(preparing.summary, '判断中…');
-  assert.equal(preparing.output, null);
 });
 
 test('buildModelOptions：策略启用时只允许 allowedModels，并保留当前值', () => {
